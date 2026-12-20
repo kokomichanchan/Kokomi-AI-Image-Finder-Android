@@ -1,0 +1,37 @@
+param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug', [switch]$Install, [string[]]$Props = @(), [string]$Tools = 'W:\Android')
+# Build the Android app (KokomiViewer). Needs: .NET 10 SDK with the android workload, JDK 17, Android SDK.
+# -Tools: a folder with dotnet\ (portable .NET SDK), jdk\ and sdk\ (Android SDK) inside.
+# The Android resource compiler (aapt2) cannot handle non-ASCII paths, so the build goes through an ASCII
+# directory junction (<Tools>\src\...) that points at this checkout. Nothing is moved or copied.
+# Works in both layouts:
+#   - inside the Windows project (android\KokomiViewer, shared code in ..\..\src, ..\..\web, ..\..\assets)
+#   - the standalone Android repository (KokomiViewer, shared code in shared\src, shared\web, shared\assets)
+# -Install: also install the APK on the phone connected by USB (needs USB debugging).
+# -Props: extra MSBuild properties, e.g. -Props 'KokomiWebDebug=true'
+# Release builds made by this script are signed with the local debug key (for testing). Use publish_android.ps1 for the real release.
+$ErrorActionPreference = 'Stop'
+$env:DOTNET_ROOT = "$Tools\dotnet"
+$env:JAVA_HOME = "$Tools\jdk"
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+$env:DOTNET_NOLOGO = '1'
+$here = (Resolve-Path $PSScriptRoot).Path
+if (Test-Path -LiteralPath (Join-Path $here '..\src\Models.cs')) {
+  $root = (Resolve-Path (Join-Path $here '..')).Path; $rel = 'android\KokomiViewer'; $linkName = 'kokomi'
+} else {
+  $root = $here; $rel = 'KokomiViewer'; $linkName = 'kokomi-android'
+}
+$link = "$Tools\src\$linkName"
+if (-not (Test-Path -LiteralPath $link)) {
+  New-Item -ItemType Directory -Force -Path "$Tools\src" | Out-Null
+  cmd /c mklink /J "$link" "$root" | Out-Null
+  if (-not (Test-Path -LiteralPath $link)) { throw "could not create junction $link" }
+}
+$proj = "$link\$rel\KokomiViewer.csproj"
+$extra = @($Props | Where-Object { $_ } | ForEach-Object { "-p:$_" })
+& "$Tools\dotnet\dotnet.exe" build $proj -f net10.0-android -c $Configuration "-p:AndroidSdkDirectory=$Tools\sdk" "-p:JavaSdkDirectory=$Tools\jdk" @extra -nologo -v:minimal
+if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+$apk = Get-ChildItem -Path "$link\$rel\bin\$Configuration\net10.0-android" -Filter '*-Signed.apk' | Select-Object -First 1
+"APK: $($apk.FullName) ($([math]::Round($apk.Length / 1MB, 1)) MB)"
+if ($Install) {
+  & "$Tools\sdk\platform-tools\adb.exe" install -r --no-incremental $apk.FullName
+}

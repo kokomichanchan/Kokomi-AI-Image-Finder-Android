@@ -1,0 +1,11 @@
+﻿# 编译输出
+bin/
+obj/
+发布/
+*.apk
+*.aab
+# 签名钥匙绝对不要提交
+*.jks
+*.keystore
+*.p12
+.kokomi-android-repo
