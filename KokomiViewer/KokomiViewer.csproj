@@ -5,8 +5,8 @@
     只有读像素 / 存 PNG 这类和系统有关的部分在 Platform 文件夹里另写（电脑版那几段用 #if !KOKOMI_ANDROID 隔开）。
     编译：android\build_android.ps1（调试版）、android\publish_android.ps1（正式版，要签名钥匙的密码）
     共用代码的位置：在电脑版项目里是 ..\..\src 等；在单独的安卓仓库里是 ..\shared\src 等（发布时用 android\sync_repo.ps1 复制过去）。
-    版本号：ApplicationDisplayVersion 写两位小数（0.1 → 0.11 → 0.12…，和电脑版同一种比较方法），
-    ApplicationVersion = 主版本×1000000 + 第二段×1000 + 第三段（0.1 → 1000，0.11 → 11000，1.0 → 1000000），每次发布必须变大。
+    版本号：第一个公开版本是 1.00，以后每次发布 +0.01（1.01、1.02…），一律写两位小数（检查更新按点分段当整数比，写成 1.1 会被当成 1.01）。
+    ApplicationVersion = 主版本×1000000 + 第二段×1000 + 第三段（1.00 → 1000000，1.01 → 1001000，1.10 → 1010000），每次发布必须变大。
   -->
   <PropertyGroup>
     <TargetFramework>net10.0-android</TargetFramework>
@@ -16,8 +16,8 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>KokomiViewer</RootNamespace>
     <ApplicationId>com.kokomichan.imagefinder</ApplicationId>
-    <ApplicationVersion>1000</ApplicationVersion>
-    <ApplicationDisplayVersion>0.1</ApplicationDisplayVersion>
+    <ApplicationVersion>1000000</ApplicationVersion>
+    <ApplicationDisplayVersion>1.00</ApplicationDisplayVersion>
     <DefineConstants>$(DefineConstants);KOKOMI_ANDROID</DefineConstants>
     <!-- 测试正式版配置时：-p:KokomiWebDebug=true 让电脑上的 Chrome 能检查网页（发布的版本不带） -->
     <DefineConstants Condition="'$(KokomiWebDebug)' == 'true'">$(DefineConstants);KOKOMI_WEBDEBUG</DefineConstants>
