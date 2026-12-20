@@ -57,6 +57,13 @@
   .about-card .lnk + .lnk { border-top: 1px solid var(--border); }
   .about-card .lnk small { color: var(--faint); font-weight: 400; }
   .about-card .new { color: #ff8a8a; font-weight: 700; }
+  .upd-mask { position: fixed; inset: 0; z-index: 45; background: rgba(5,6,15,0.6); display: flex; align-items: center; justify-content: center; padding: 24px 18px; }   /* App：发现新版本的弹窗 */
+  .upd-box { background: var(--elevated); border: 1px solid var(--border); border-radius: 14px; padding: 18px 16px 14px; width: min(440px, 100%); max-height: 80vh; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 50px rgba(5,6,15,0.6); }
+  .upd-box .t { font-size: 17px; font-weight: 700; }
+  .upd-box .t small { display: block; font-size: 12.5px; color: var(--faint); font-weight: 400; margin-top: 3px; }
+  .upd-box .notes { background: var(--panel); border-radius: 8px; padding: 10px 12px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.65; color: var(--muted); min-height: 0; flex: 1; }
+  .upd-box .btns { display: flex; gap: 10px; }
+  .upd-box .btns button { flex: 1; padding: 12px; }
   .lib .nm { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; line-height: 1.2; }
   .lib .nm b { font-size: 15.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .lib .nm small { font-size: 11.5px; color: var(--faint); font-weight: 400; }
@@ -313,6 +320,13 @@
     <span style="width:34px"></span>
   </div>
   <div class="conn-body" id="aboutBody"></div>
+</div>
+<div class="upd-mask" id="updDlg" hidden>
+  <div class="upd-box">
+    <div class="t" id="updDlgTitle"></div>
+    <div class="notes" id="updDlgNotes"></div>
+    <div class="btns"><button onclick="updLater()">以后再说</button><button class="primary" onclick="updNow()"><svg class="i sm"><use href="#i-download"/></svg>现在更新</button></div>
+  </div>
 </div>
 <div id="lb"><span class="res" id="lbRes"></span><button class="close" onclick="history.back()" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button><img id="lbImg" alt=""></div>
 <div class="sheet-mask" id="sheetMask" onclick="history.back()"></div>
@@ -912,13 +926,24 @@ async function refreshUpd(fromInit) {
   if (!u || u.version === undefined) return;   // 不是 App（或 App 太旧）
   S.upd = u;
   $('updDot').hidden = !u.newer;
-  // 每个新版本只提示一次；之后左上角图标上的小红点一直在，直到更新
-  if (u.newer && u.latest && u.notified !== u.latest) {
-    toast('发现新版本 v' + u.latest + '：点左上角图标 →「关于扣扣米」更新', 'ok');
-    api('/api/app/update_settings', { notified: u.latest });
-  }
+  // 每个新版本弹一次窗；之后左上角图标上的小红点一直在，直到更新。正在看图 / 开着别的窗口时先不打扰，关掉回到图库再弹
+  if (u.newer && u.latest && u.notified !== u.latest) S.updPending = true;
+  maybeShowUpdDlg();
   if (!$('about').hidden) renderAbout();
 }
+function maybeShowUpdDlg() {
+  const u = S.upd || {};
+  if (!S.updPending || !u.newer || layers.length || !$('updDlg').hidden) return;
+  S.updPending = false;
+  const info = u.info || {};
+  $('updDlgTitle').innerHTML = `发现新版本 v${esc(u.latest)}<small>现在是 v${esc(u.version || '?')}${info.published ? ' · ' + esc(String(info.published).slice(0, 10)) + ' 发布' : ''} · 更新不会删掉星标和设置</small>`;
+  $('updDlgNotes').textContent = notesText(info.notes) || '（没有写更新内容）';
+  $('updDlgNotes').hidden = !notesText(info.notes);
+  pushLayer('upd'); $('updDlg').hidden = false;
+  api('/api/app/update_settings', { notified: u.latest });   // 这个版本弹过了，下次不再弹
+}
+function updLater() { if (layers[layers.length - 1] === 'upd') history.back(); toast('以后可以点左上角图标 →「关于扣扣米」更新'); }
+function updNow() { afterPop = () => { openAbout(); installUpd(); }; if (layers[layers.length - 1] === 'upd') history.back(); else { const f = afterPop; afterPop = null; f(); } }
 function openAbout() {
   if (layers[layers.length - 1] !== 'about') { pushLayer('about'); $('about').hidden = false; document.body.classList.add('lock'); }
   renderAbout();
@@ -941,7 +966,7 @@ function renderAbout() {
     h += `<div><span class='new'>有新版本 v${esc(u.latest)}</span>${info.published ? `<span class='muted'>（${esc(String(info.published).slice(0, 10))} 发布）</span>` : ''}</div>`;
     const nt = notesText(info.notes);
     if (nt) h += `<div class='notes'>${esc(nt)}</div>`;
-    if (u.need_perm) h += `<div class='muted'>${esc(u.progress || '')}。第一次更新时系统会要求允许本 App「安装未知应用」：点下面的按钮，在打开的设置里打开开关，再回到这里就会接着安装。</div><div class='row2'><button class='primary' onclick='installPerm()'>去允许安装</button></div>`;
+    if (u.need_perm) h += `<div class='muted'>下载好了。第一次更新要允许本 App「安装未知应用」：点下面的按钮，在打开的设置里打开开关（小米等手机会先弹一个风险提示，勾选「我已知晓」后点确定），再回到这里就会接着安装。</div><div class='row2'><button class='primary' onclick='installPerm()'>去允许安装</button></div>`;
     else h += `${u.ready && u.progress ? `<div class='muted'>${esc(u.progress)}</div>` : ''}<div class='row2'><button class='primary' onclick='installUpd()'>${ico('download')}${u.ready ? '安装新版' : '下载并安装'}</button></div>`;
     h += `<div class='muted' style='font-size:12.5px'>更新不会删掉你的星标、配对过的电脑和设置。</div>`;
   } else if (info.ok && info.none) h += `<div class='muted'>还没有发布过版本。</div>`;
@@ -1007,7 +1032,7 @@ function dropLayers() {
   $('sheetMask').classList.remove('show'); $('sheet').classList.remove('show');
   $('lb').classList.remove('show'); lv.pts.clear();
   if (!$('vw').hidden) { $('vw').hidden = true; S.cur = -1; }
-  $('conn').hidden = true; $('about').hidden = true; clearInterval(aboutTimer); document.body.classList.remove('lock');
+  $('conn').hidden = true; $('about').hidden = true; $('updDlg').hidden = true; clearInterval(aboutTimer); document.body.classList.remove('lock');
   exitSel(true);
   if (layers.includes('sim')) { S.similar = null; renderSimBar(); }
   layers.length = 0; ignorePop++; history.go(-n);
@@ -1021,9 +1046,11 @@ addEventListener('popstate', () => {
   else if (top === 'vw') { hideViewer(); }
   else if (top === 'conn') { $('conn').hidden = true; document.body.classList.remove('lock'); }
   else if (top === 'about') { $('about').hidden = true; document.body.classList.remove('lock'); clearInterval(aboutTimer); }
+  else if (top === 'upd') { $('updDlg').hidden = true; }
   else if (top === 'sel') { exitSel(true); }
   else if (top === 'sim') { S.similar = null; renderSimBar(); resetAndLoad(); window.scrollTo({ top: 0 }); }
   if (afterPop) { const f = afterPop; afterPop = null; f(); }   // 等这一层真的关了再做下一步（比如关掉看图再进入找相似图）
+  else if (!layers.length && S.updPending) setTimeout(maybeShowUpdDlg, 300);   // 回到图库了：补上刚才没弹的新版本提示
 });
 let afterPop = null;
 
