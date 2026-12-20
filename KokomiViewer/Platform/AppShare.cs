@@ -1,0 +1,341 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace TiefseeFilterApp
+{
+    /// <summary>
+    /// 分享相关：去掉参数再分享、生成小番茄混淆图、相册里的混淆图自动还原（参考电脑版：认出来就显示还原后的样子，分享 / 存的也是还原后的图）。
+    /// </summary>
+    internal static partial class Program
+    {
+        /// <summary>
+        /// 去掉生成参数：JPEG 按字节删掉 EXIF / XMP / 注释这些段（画质不变）；其它格式解码后把每个颜色的最低一位清掉（RGB 隐写）、
+        /// 透明度 254 / 255 一律改成 255（NAI 隐写在透明通道里），重新存成不带任何文字块的 PNG——看起来和原图一样。
+        /// 最后再读一遍，还能读出参数就不给（返回 null 和原因），免得以为去掉了其实没去掉。
+        /// </summary>
+        internal static string StripMetadata(string src, string outDir, string name, out string outName, out string error)
+        {
+            outName = null; error = null;
+            Directory.CreateDirectory(outDir);
+            string stem = SafeFileName(Path.GetFileNameWithoutExtension(name ?? "image"));
+            if (stem.EndsWith("_无参数", StringComparison.Ordinal)) stem = stem.Substring(0, stem.Length - 4);
+            stem += "_无参数";
+            byte[] bytes = File.ReadAllBytes(src);
+            string outFile;
+            try
+            {
+                // 带旋转标记的 JPEG（手机竖着拍的照片）：删掉 EXIF 段会连旋转标记一起删，分享出去就是横的，所以按标记转正后存成 PNG
+                bool rotatedJpeg = bytes.Length > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && ExifOrientation(bytes) is int o && o >= 2 && o <= 8;
+                if (bytes.Length > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && !rotatedJpeg)
+                {
+                    outFile = Path.Combine(outDir, stem + ".jpg");
+                    File.WriteAllBytes(outFile, StripJpegSegments(bytes));
+                }
+                else if (bytes.Length > 3 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F')
+                {
+                    outFile = Path.Combine(outDir, stem + ".gif");   // GIF 里没有生成参数
+                    File.WriteAllBytes(outFile, bytes);
+                }
+                else
+                {
+                    int w, h; bool alpha; string why;
+                    int[] px = LoadArgbPixels(bytes, true, out w, out h, out alpha, out why);
+                    if (px == null) { error = "读不了这张图：" + why; return null; }
+                    for (int i = 0; i < px.Length; i++)
+                    {
+                        int p = px[i], a = (p >> 24) & 0xFF;
+                        a = a >= 254 ? 255 : a & 0xFE;
+                        px[i] = (a << 24) | (p & 0x00FEFEFE);
+                    }
+                    outFile = Path.Combine(outDir, stem + ".png");
+                    SaveArgbPng(px, w, h, alpha, outFile);
+                }
+            }
+            catch (Exception ex) { error = "去掉参数失败：" + ex.Message; return null; }
+            MetaResult m = null;
+            try { m = ClassifyMetadata(outFile, true, false); } catch { }
+            if (m != null && !m.ReadFailed && !string.IsNullOrEmpty(m.Source) && m.Source != "none")
+            {
+                try { File.Delete(outFile); } catch { }
+                error = "去掉以后还能读出参数，为了安全没有分享";
+                return null;
+            }
+            outName = Path.GetFileName(outFile);
+            return outFile;
+        }
+
+        /// <summary>JPEG：只留画面需要的段（量化表、哈夫曼表、帧头、JFIF、ICC 颜色、Adobe），EXIF / XMP / 注释 / 其它应用段全部去掉。</summary>
+        private static byte[] StripJpegSegments(byte[] b)
+        {
+            var o = new MemoryStream(b.Length);
+            o.WriteByte(0xFF); o.WriteByte(0xD8);
+            int i = 2;
+            while (i + 3 < b.Length)
+            {
+                if (b[i] != 0xFF) { i++; continue; }
+                byte m = b[i + 1];
+                if (m == 0xFF) { i++; continue; }                       // 填充
+                if (m == 0xD9) { o.WriteByte(0xFF); o.WriteByte(0xD9); return o.ToArray(); }
+                if (m == 0xDA) { o.Write(b, i, b.Length - i); return o.ToArray(); }   // 扫描数据开始：后面原样照抄
+                if ((m >= 0xD0 && m <= 0xD7) || m == 0x01) { o.WriteByte(0xFF); o.WriteByte(m); i += 2; continue; }
+                int len = (b[i + 2] << 8) | b[i + 3];
+                if (len < 2 || i + 2 + len > b.Length) break;
+                bool drop = m == 0xFE || (m >= 0xE1 && m <= 0xEF && m != 0xE2 && m != 0xEE);   // 注释、APP1（EXIF / XMP）、APP3~APP13、APP15
+                if (!drop) o.Write(b, i, 2 + len);
+                i += 2 + len;
+            }
+            o.Write(b, i, Math.Max(0, b.Length - i));
+            return o.ToArray();
+        }
+
+        /// <summary>生成小番茄混淆图（按 EXIF 转正后再混淆），存成 PNG 返回路径。</summary>
+        internal static string MakeScrambledFile(string src, string name, string outDir, out string error)
+        {
+            error = null;
+            int w, h; bool alpha; string why;
+            int[] px = LoadArgbPixels(File.ReadAllBytes(src), true, out w, out h, out alpha, out why);
+            if (px == null) { error = "没法生成混淆图：" + why; return null; }
+            var dst = new int[px.Length];
+            TomatoPermute(px, dst, GilbertCurve(w, h), false);
+            Directory.CreateDirectory(outDir);
+            string stem = SafeFileName(Path.GetFileNameWithoutExtension(name ?? "image"));
+            foreach (string suf in new[] { "_已还原", "_无参数" }) if (stem.EndsWith(suf, StringComparison.Ordinal)) stem = stem.Substring(0, stem.Length - suf.Length);
+            string outFile = Path.Combine(outDir, stem + "_混淆.png");
+            SaveArgbPng(dst, w, h, alpha, outFile);
+            return outFile;
+        }
+
+        // ---------- 相册里的混淆图（同电脑版）：图库翻到哪一页，后台就检查那一页里没有元数据的图；
+        // 认出来以后缩略图、看图、分享都用还原后的样子。结果存 files/gallery_tomato.tsv（可删，删了重新查），还原图存 files/gtomato/ ----------
+        private sealed class GalTomatoInfo { public string File; public string Source = "none", Model = "", Prompt = ""; public double Ratio; public bool Manual; }
+        private static readonly Dictionary<string, GalTomatoInfo> _galTomato = new Dictionary<string, GalTomatoInfo>(StringComparer.Ordinal);   // 键 → 还原结果（null = 查过，不是）
+        private static bool _galTomatoLoaded;
+        private static int _galTomatoVersion;
+        private static readonly LinkedList<int> _galTomatoQueue = new LinkedList<int>();
+        private static readonly HashSet<int> _galTomatoQueued = new HashSet<int>();
+        private static bool _galTomatoRunning;
+
+        private static string GalTomatoPath { get { return Path.Combine(FilesRoot, "gallery_tomato.tsv"); } }
+        private static string GalTomatoDir { get { return Path.Combine(FilesRoot, "gtomato"); } }
+        private static string GalTomatoFileFor(string key)
+        {
+            using (var md5 = System.Security.Cryptography.MD5.Create())
+                return Path.Combine(GalTomatoDir, BitConverter.ToString(md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes(key))).Replace("-", "").ToLowerInvariant() + ".png");
+        }
+
+        // 调用时已持有 _galTomato 锁
+        private static void GalTomatoLoadLocked()
+        {
+            if (_galTomatoLoaded) return;
+            _galTomatoLoaded = true;
+            try
+            {
+                if (!File.Exists(GalTomatoPath)) return;
+                foreach (string line in File.ReadAllLines(GalTomatoPath))
+                {
+                    var f = line.Split('\t');
+                    if (f.Length < 2 || f[0].Length == 0) continue;
+                    if (f[1] != "1") { _galTomato[f[0]] = null; continue; }
+                    string file = GalTomatoFileFor(f[0]);
+                    if (!File.Exists(file)) { _galTomato.Remove(f[0]); continue; }   // 还原图被删了：下次重新查
+                    var t = new GalTomatoInfo { File = file, Manual = f.Length > 2 && f[2] == "1" };
+                    if (f.Length > 5) { t.Source = f[3].Length > 0 ? f[3] : "none"; t.Model = TsvUnesc(f[4]); t.Prompt = TsvUnesc(f[5]); }
+                    if (f.Length > 6) double.TryParse(f[6], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out t.Ratio);
+                    _galTomato[f[0]] = t;
+                }
+            }
+            catch (Exception ex) { LogWarn("读混淆图记录：" + ex.Message); }
+        }
+
+        // 调用时已持有 _galTomato 锁
+        private static void GalTomatoSaveLocked(string key, GalTomatoInfo t)
+        {
+            _galTomato[key] = t;
+            _galTomatoVersion++;
+            try
+            {
+                Directory.CreateDirectory(FilesRoot);
+                string line = t == null ? key + "\t0" : key + "\t1\t" + (t.Manual ? "1" : "0") + "\t" + t.Source + "\t" + TsvEsc(t.Model) + "\t" + TsvEsc(t.Prompt) + "\t" + t.Ratio.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                File.AppendAllText(GalTomatoPath, line + "\n");
+            }
+            catch (Exception ex) { LogWarn("记混淆图：" + ex.Message); }
+        }
+
+        private static GalTomatoInfo GalTomatoOf(GalleryItem it)
+        {
+            if (it == null) return null;
+            lock (_galTomato) { GalTomatoLoadLocked(); GalTomatoInfo t; return _galTomato.TryGetValue(GalKey(it), out t) ? t : null; }
+        }
+        private static bool GalTomatoChecked(GalleryItem it) { lock (_galTomato) { GalTomatoLoadLocked(); return _galTomato.ContainsKey(GalKey(it)); } }
+        private static int GalTomatoCount(List<GalleryItem> all) { lock (_galTomato) { GalTomatoLoadLocked(); int n = 0; foreach (var x in all) { GalTomatoInfo t; if (_galTomato.TryGetValue(GalKey(x), out t) && t != null) n++; } return n; } }
+        private static int GalTomatoVersion { get { lock (_galTomato) return _galTomatoVersion; } }
+
+        /// <summary>值得检查的图：读完元数据、没有元数据、不是动图、30KB 以上、约 450×450 以上（尺寸未知时照样查）。</summary>
+        private static bool GalTomatoCandidate(GalleryItem x)
+        {
+            if (!x.Checked || x.Source != "none" || x.Anim == 'g' || x.Anim == 'w' || x.Mime == "image/gif" || x.Size < 30 * 1024) return false;
+            if (x.W > 0 && x.H > 0 && ((long)x.W * x.H < 200000 || x.W > 4096 || x.H > 4096)) return false;
+            return true;
+        }
+
+        /// <summary>这一页里还没查过的图排进后台检查（最新看到的排最前）。</summary>
+        private static void GalQueueTomato(IEnumerable<GalleryItem> page)
+        {
+            var add = new List<int>();
+            foreach (var x in page) if (GalTomatoCandidate(x) && !GalTomatoChecked(x)) add.Add(x.Id);
+            if (add.Count == 0) return;
+            bool start = false;
+            lock (_galTomatoQueue)
+            {
+                for (int k = add.Count - 1; k >= 0; k--)
+                {
+                    int id = add[k];
+                    if (_galTomatoQueued.Contains(id)) { _galTomatoQueue.Remove(id); _galTomatoQueue.AddFirst(id); continue; }
+                    _galTomatoQueued.Add(id); _galTomatoQueue.AddFirst(id);
+                }
+                while (_galTomatoQueue.Count > 3000) { _galTomatoQueued.Remove(_galTomatoQueue.Last.Value); _galTomatoQueue.RemoveLast(); }
+                if (!_galTomatoRunning) { _galTomatoRunning = true; start = true; }
+            }
+            if (!start) return;
+            var th = new System.Threading.Thread(GalTomatoWorker) { IsBackground = true, Priority = System.Threading.ThreadPriority.Lowest, Name = "tomato" };
+            th.Start();
+        }
+
+        private static void GalTomatoWorker()
+        {
+            int found = 0, done = 0;
+            while (true)
+            {
+                int id;
+                lock (_galTomatoQueue)
+                {
+                    if (_galTomatoQueue.Count == 0) { _galTomatoRunning = false; break; }
+                    id = _galTomatoQueue.First.Value; _galTomatoQueue.RemoveFirst(); _galTomatoQueued.Remove(id);
+                }
+                try
+                {
+                    var it = GalGet(id);
+                    if (it == null || GalTomatoChecked(it)) continue;
+                    done++;
+                    if (GalTomatoDetect(it, false) != null) found++;
+                }
+                catch (Exception ex) { LogWarn("检查混淆图：" + ex.Message); }
+            }
+            if (done > 0) LogInfo("检查混淆图 " + done + " 张，认出 " + found + " 张");
+        }
+
+        /// <summary>检查 / 还原一张图并记下结果。force = 手动解混淆（不判断像不像，按更平滑的方向还原）。返回还原结果，不是混淆图返回 null。</summary>
+        private static readonly object _galTomatoDetectLock = new object();
+
+        private static GalTomatoInfo GalTomatoDetect(GalleryItem it, bool force)
+        {
+            // 同一时间只查一张（看图时当场查和后台排队查可能碰上同一张，两边会写同一个还原图文件）
+            lock (_galTomatoDetectLock)
+            {
+                if (!force) { lock (_galTomato) { GalTomatoLoadLocked(); GalTomatoInfo t; if (_galTomato.TryGetValue(GalKey(it), out t)) return t; } }
+                return GalTomatoDetectCore(it, force);
+            }
+        }
+
+        private static GalTomatoInfo GalTomatoDetectCore(GalleryItem it, bool force)
+        {
+            string key = GalKey(it);
+            string src = null, tmp = null;
+            if (it.Path.Length > 0) { try { if (File.Exists(it.Path)) using (File.OpenRead(it.Path)) src = it.Path; } catch { } }
+            if (src == null) { string name; src = tmp = GalleryFileForShare(it.Id, CacheRoot, out name, true); }
+            if (src == null) throw new IOException("读不了这张图");
+            string outPng = GalTomatoFileFor(key);
+            Directory.CreateDirectory(GalTomatoDir);
+            double ratio = 0;
+            string restored = null, detail;
+            try
+            {
+                if (!force) restored = TryUndoTomato(src, outPng, out detail);
+                else
+                {
+                    int w, h; bool alpha; string why;
+                    int[] px = LoadArgbPixels(File.ReadAllBytes(src), false, out w, out h, out alpha, out why);
+                    if (px == null) throw new IOException("没法解混淆：" + why);
+                    int dir; string d2;
+                    int[] outPx = ForceTomatoPixels(px, w, h, out dir, out ratio, out d2);
+                    SaveArgbPng(outPx, w, h, alpha, outPng);
+                    restored = outPng;
+                }
+            }
+            finally { if (tmp != null) { try { File.Delete(tmp); } catch { } } }
+            if (restored == null) { lock (_galTomato) GalTomatoSaveLocked(key, null); return null; }
+            var info = new GalTomatoInfo { File = restored, Ratio = ratio, Manual = force };
+            try
+            {
+                var m = ClassifyMetadata(restored, true, false);   // 还原后可能读得出 NAI 隐写
+                if (m != null && !m.ReadFailed) { info.Source = string.IsNullOrEmpty(m.Source) ? "none" : m.Source; info.Model = m.Model ?? ""; info.Prompt = m.Prompt ?? ""; }
+            }
+            catch { }
+            try { File.Delete(GalTomatoThumbPath(it)); } catch { }
+            lock (_galTomato) GalTomatoSaveLocked(key, info);
+            return info;
+        }
+
+        private static string GalTomatoThumbPath(GalleryItem it) { return Path.Combine(CacheRoot, "gthumb", it.Id + "_" + it.Mtime + "_" + it.Size + "_tm.jpg"); }
+
+        /// <summary>混淆图的缩略图：用还原后的图缩小（短边约 360）。</summary>
+        private static Stream GalTomatoThumb(GalleryItem it, GalTomatoInfo t)
+        {
+            string f = GalTomatoThumbPath(it);
+            if (File.Exists(f)) return File.OpenRead(f);
+            var o = new Android.Graphics.BitmapFactory.Options { InJustDecodeBounds = true };
+            Android.Graphics.BitmapFactory.DecodeFile(t.File, o);
+            int sample = 1; while (Math.Min(o.OutWidth, o.OutHeight) / (sample * 2) >= 360) sample *= 2;
+            var bmp = Android.Graphics.BitmapFactory.DecodeFile(t.File, new Android.Graphics.BitmapFactory.Options { InSampleSize = sample });
+            if (bmp == null) return null;
+            try
+            {
+                var ms = new MemoryStream();
+                bmp.Compress(Android.Graphics.Bitmap.CompressFormat.Jpeg, 82, ms);
+                try { Directory.CreateDirectory(Path.GetDirectoryName(f)); string tmp = f + "." + System.Threading.Thread.CurrentThread.ManagedThreadId + ".tmp"; File.WriteAllBytes(tmp, ms.ToArray()); File.Move(tmp, f, true); } catch { }
+                ms.Position = 0;
+                return ms;
+            }
+            finally { bmp.Recycle(); }
+        }
+
+        /// <summary>/api/tomato_flags {ids}：这些图里哪些已经认出是混淆图（网页看到 tomato_version 变了时问）。</summary>
+        private static Dictionary<string, object> GalTomatoFlags(HashSet<int> ids)
+        {
+            var hit = new List<int>();
+            foreach (int id in ids) { var it = GalGet(id); if (it != null && GalTomatoOf(it) != null) hit.Add(id); }
+            return new Dictionary<string, object> { { "ok", true }, { "ids", hit } };
+        }
+
+        /// <summary>/api/app/tomato {id, force, off}：看图时问这张是不是混淆图；force = 手动解混淆；off = 不当成混淆图了。</summary>
+        internal static Dictionary<string, object> GalTomato(int id, bool force, bool off)
+        {
+            var it = GalGet(id);
+            if (it == null) return new Dictionary<string, object> { { "error", "找不到这张图" } };
+            string key = GalKey(it);
+            if (off)
+            {
+                lock (_galTomato) GalTomatoSaveLocked(key, null);
+                try { File.Delete(GalTomatoThumbPath(it)); } catch { }
+                return new Dictionary<string, object> { { "tomato", false } };
+            }
+            if (!force)
+            {
+                lock (_galTomato) { GalTomatoLoadLocked(); GalTomatoInfo t; if (_galTomato.TryGetValue(key, out t)) return TomatoJson(t); }
+                if (!GalTomatoCandidate(it)) return new Dictionary<string, object> { { "tomato", false } };
+            }
+            if (it.Mime == "image/gif") return new Dictionary<string, object> { { "error", "GIF 动图没法解混淆" } };
+            try { return TomatoJson(GalTomatoDetect(it, force)); }
+            catch (Exception ex) { return new Dictionary<string, object> { { "error", ex.Message.StartsWith("没法", StringComparison.Ordinal) ? ex.Message : "解混淆失败：" + ex.Message } }; }
+        }
+
+        private static Dictionary<string, object> TomatoJson(GalTomatoInfo t)
+        {
+            if (t == null) return new Dictionary<string, object> { { "tomato", false } };
+            string family = "";
+            if (t.Source != "none") { try { family = ModelFamilyOf(new ImageRecord { source = t.Source, model = t.Model, model_lower = t.Model.ToLowerInvariant(), prompt = t.Prompt }) ?? ""; } catch { } }
+            return new Dictionary<string, object> { { "tomato", true }, { "source", t.Source }, { "model", t.Model }, { "family", family }, { "manual", t.Manual }, { "ratio", t.Ratio } };
+        }
+    }
+}
