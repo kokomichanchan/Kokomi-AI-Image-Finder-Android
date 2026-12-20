@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    扣扣米原图检索器 安卓版：手机相册图库、选图看参数、连电脑看图库。
+    读元数据、NAI 隐写、提示词结构、模型系列、token 数、小番茄混淆的代码直接用电脑版 src 里的同一份源码（下面 Compile Include），
+    只有读像素 / 存 PNG 这类和系统有关的部分在 Platform 文件夹里另写（电脑版那几段用 #if !KOKOMI_ANDROID 隔开）。
+    编译：android\build_android.ps1（调试版）、android\publish_android.ps1（正式版，要签名钥匙的密码）
+    共用代码的位置：在电脑版项目里是 ..\..\src 等；在单独的安卓仓库里是 ..\shared\src 等（发布时用 android\sync_repo.ps1 复制过去）。
+    版本号：ApplicationDisplayVersion 写两位小数（0.1 → 0.11 → 0.12…，和电脑版同一种比较方法），
+    ApplicationVersion = 主版本×1000000 + 第二段×1000 + 第三段（0.1 → 1000，0.11 → 11000，1.0 → 1000000），每次发布必须变大。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <OutputType>Exe</OutputType>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>KokomiViewer</RootNamespace>
+    <ApplicationId>com.kokomichan.imagefinder</ApplicationId>
+    <ApplicationVersion>1000</ApplicationVersion>
+    <ApplicationDisplayVersion>0.1</ApplicationDisplayVersion>
+    <DefineConstants>$(DefineConstants);KOKOMI_ANDROID</DefineConstants>
+    <!-- 测试正式版配置时：-p:KokomiWebDebug=true 让电脑上的 Chrome 能检查网页（发布的版本不带） -->
+    <DefineConstants Condition="'$(KokomiWebDebug)' == 'true'">$(DefineConstants);KOKOMI_WEBDEBUG</DefineConstants>
+    <!-- 只打 ARM 手机用的两种（模拟器用的 x86 / x64 不要），安装包小一半 -->
+    <RuntimeIdentifiers Condition="'$(Configuration)' == 'Release'">android-arm64;android-arm</RuntimeIdentifiers>
+    <AndroidPackageFormat Condition="'$(Configuration)' == 'Release'">apk</AndroidPackageFormat>
+    <!-- 共用的电脑版代码里有些变量 / 分支在安卓上用不到 -->
+    <NoWarn>$(NoWarn);CS0168;CS0169;CS0219;CS0414;CS0649;CS0162;CA1416;CA1422;CS8632</NoWarn>
+    <TrimMode>partial</TrimMode>
+    <!-- 调试版也把程序本体打进安装包（默认要配合 IDE 推送），这样拷到手机上直接装就能用 -->
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <KokomiShared Condition="Exists('$(MSBuildThisFileDirectory)..\..\src\Models.cs')">$(MSBuildThisFileDirectory)..\..\</KokomiShared>
+    <KokomiShared Condition="'$(KokomiShared)' == ''">$(MSBuildThisFileDirectory)..\shared\</KokomiShared>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 「关于」里显示的编译时间 -->
+    <AssemblyMetadata Include="KokomiBuildTime" Value="$([System.DateTime]::Now.ToString('yyyy-MM-dd HH:mm'))" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="$(KokomiShared)src\Models.cs" Link="Shared\Models.cs" />
+    <Compile Include="$(KokomiShared)src\MetaPatterns.cs" Link="Shared\MetaPatterns.cs" />
+    <Compile Include="$(KokomiShared)src\PlaceholderRules.cs" Link="Shared\PlaceholderRules.cs" />
+    <Compile Include="$(KokomiShared)src\MetadataReader.cs" Link="Shared\MetadataReader.cs" />
+    <Compile Include="$(KokomiShared)src\MetadataClassify.cs" Link="Shared\MetadataClassify.cs" />
+    <Compile Include="$(KokomiShared)src\MetaForeign.cs" Link="Shared\MetaForeign.cs" />
+    <Compile Include="$(KokomiShared)src\StealthPng.cs" Link="Shared\StealthPng.cs" />
+    <Compile Include="$(KokomiShared)src\PromptDetail.cs" Link="Shared\PromptDetail.cs" />
+    <Compile Include="$(KokomiShared)src\ModelFamily.cs" Link="Shared\ModelFamily.cs" />
+    <Compile Include="$(KokomiShared)src\TokenCount.cs" Link="Shared\TokenCount.cs" />
+    <Compile Include="$(KokomiShared)src\TomatoScramble.cs" Link="Shared\TomatoScramble.cs" />
+    <Compile Include="$(KokomiShared)src\SimHash.cs" Link="Shared\SimHash.cs" />
+    <!-- 相册图库的页面 = 电脑版「手机访问」的手机网页（同一份文件） -->
+    <AndroidAsset Include="$(KokomiShared)web\mobile.html" Link="Assets\www\gallery.html" />
+    <EmbeddedResource Include="$(KokomiShared)assets\tokenizer\clip_merges.txt.gz" LogicalName="TiefseeFilterApp.tok.clip_merges.gz" />
+    <EmbeddedResource Include="$(KokomiShared)assets\tokenizer\t5_vocab.txt.gz" LogicalName="TiefseeFilterApp.tok.t5_vocab.gz" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Mono.Android.Export" />
+  </ItemGroup>
+</Project>
