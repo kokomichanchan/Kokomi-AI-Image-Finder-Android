@@ -66,10 +66,12 @@ namespace TiefseeFilterApp
                 _galPerm = perm;
                 if (perm == "denied") { _galError = ""; return; }
                 if (_galListing) return;
-                if (!force && _galListedOnce && System.Environment.TickCount64 - _galLastList < 15000) return;
-                // 相册没变（系统的变更计数没动）就不重列：重列几万张图要一两秒，网页每几秒就会问一次状态
+                // 先看系统的相册变更计数（很快）：变了就马上重列（刚在 QQ 里保存的图回到 App 就能看到），没变就不重列
+                // （重列几万张图要一两秒，网页每几秒就会问一次状态）。旧系统（安卓 10 及以前）没有这个计数时按 15 秒一次。
                 long gen = GalMediaGeneration();
-                if (!force && _galListedOnce && gen >= 0 && gen == _galGen) { _galLastList = System.Environment.TickCount64; return; }
+                if (!force && _galListedOnce && gen >= 0 && gen == _galGen) return;
+                long since = System.Environment.TickCount64 - _galLastList;
+                if (!force && _galListedOnce && since < (gen < 0 ? 15000 : 3000)) return;   // 别的 App 一直在写文件时计数一直变：最多 3 秒列一次
                 _galListing = true;
                 _galGen = gen;
             }
@@ -274,6 +276,7 @@ namespace TiefseeFilterApp
                             if (foundSince > 0) { _galWatch++; foundSince = 0; }
                         }
                     }
+                    GalTomatoAfterMeta(it);   // 列表里显示过、在等它读完元数据的图：现在排进混淆检查
                 }
             };
             Task.Run(() =>
@@ -672,6 +675,7 @@ namespace TiefseeFilterApp
                         }
                 }
                 catch { }
+                GalTomatoAfterMeta(it);
             }
             var rec = new ImageRecord { id = it.Id, path = it.Path, name = it.Name, source = it.Source, model = it.Model, prompt = it.Prompt, size = it.Size, model_lower = it.Model.ToLowerInvariant() };
             var itemInfo = new Dictionary<string, object> { { "source", it.Source }, { "model", it.Model }, { "family", it.Family }, { "checked", it.Checked } };

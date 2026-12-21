@@ -119,6 +119,7 @@ namespace TiefseeFilterApp
             {
                 case "/api/app/discover": r = PcDiscover(GetStr(b, "host", "")); break;
                 case "/api/app/pair": r = PcPair(GetStr(b, "host", ""), GetStr(b, "code", "")); break;
+                case "/api/app/pair_ask": r = PcPairAsk(GetStr(b, "host", "")); break;   // 叫电脑弹出配对码窗口
                 case "/api/app/source": r = PcSetSource(GetStr(b, "key", "phone")); break;
                 case "/api/app/forget": r = PcForget(GetStr(b, "id", "")); break;
                 case "/api/app/tomato": r = GalTomato(GetInt(b, "id", -1), GetBool(b, "force"), GetBool(b, "off")); break;   // 相册里的图是不是小番茄混淆图（AppShare.cs）
@@ -354,6 +355,25 @@ namespace TiefseeFilterApp
             int slash = s.IndexOf('/'); if (slash >= 0) s = s.Substring(0, slash);
             if (s.IndexOf(':') < 0) s += ":" + DefaultLanPort;
             return s;
+        }
+
+        /// <summary>叫电脑弹出配对码窗口（电脑 v1.50 起有）。旧电脑回答 401 / 403 → old = true，网页提示去「手机访问」里看。</summary>
+        private static Dictionary<string, object> PcPairAsk(string host)
+        {
+            host = NormalizeHost(host);
+            if (!System.Text.RegularExpressions.Regex.IsMatch(host, @"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$")) return new Dictionary<string, object> { { "error", "地址不对" } };
+            try
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, "http://" + host + "/api/lan/pair_ask") { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+                var resp = PcHttp.SendAsync(req).GetAwaiter().GetResult();
+                int status = (int)resp.StatusCode;
+                string txt = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                var d = NewJson().DeserializeObject(txt) as Dictionary<string, object>;
+                if (d != null && d.ContainsKey("ok")) return new Dictionary<string, object> { { "ok", true } };
+                if (status == 401 || status == 403 || status == 404) return new Dictionary<string, object> { { "old", true } };
+                return new Dictionary<string, object> { { "error", d != null ? GetStr(d, "error", "电脑没有弹出配对码") : "电脑没有弹出配对码" } };
+            }
+            catch (Exception ex) { return new Dictionary<string, object> { { "error", "连不上这台电脑：" + ex.Message } }; }
         }
 
         private static Dictionary<string, object> PcPair(string host, string code)

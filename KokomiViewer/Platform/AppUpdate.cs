@@ -27,8 +27,8 @@ namespace TiefseeFilterApp
         private const string AppUpdGitee = "kokomichan/Kokomi-AI-Image-Finder-Android";
         internal const string AppGithubPage = "https://github.com/" + AppUpdRepo;
         internal const string AppGiteePage = "https://gitee.com/" + AppUpdGitee;
-        private const string PcGithubPage = "https://github.com/kokomichanchan/Kokomi-AI-Image-Finder";
-        private const string PcGiteePage = "https://gitee.com/kokomichan/Kokomi-AI-Image-Finder";
+        private const string PcGithubPage = "https://github.com/kokomichanchan/Kokomi-AI-Image-Finder/releases/latest";   // 电脑版下载页（「关于」→ 电脑版）
+        private const string PcGiteePage = "https://gitee.com/kokomichan/Kokomi-AI-Image-Finder/releases";
         private static readonly Regex AppApkRe = new Regex(@"^Kokomi-AI-Image-Finder-Android-v\d+(\.\d+){1,2}\.apk$", RegexOptions.IgnoreCase);
         private static readonly Regex AppSha256Re = new Regex(@"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])");
         private static readonly Regex AppVerRe = new Regex(@"^\d+(\.\d+){1,2}$");
@@ -67,6 +67,12 @@ namespace TiefseeFilterApp
                 return _auHttp;
             }
         }
+
+#if KOKOMI_TEST
+        internal const bool AppIsTest = true;
+#else
+        internal const bool AppIsTest = false;
+#endif
 
         internal static string AppCurrentVersion()
         {
@@ -138,6 +144,9 @@ namespace TiefseeFilterApp
         /// <summary>打开 App / 回到 App 时调用：开着自动检查、离上次检查超过 20 小时就在后台查一次；装好新版后删掉留着的安装包。</summary>
         internal static void AppUpdateAutoCheck(int delayMs)
         {
+#if KOKOMI_TEST
+            return;   // 测试版不检查更新（正式版的安装包包名不一样，也装不上去）
+#endif
             Task.Run(async () =>
             {
                 try
@@ -176,6 +185,9 @@ namespace TiefseeFilterApp
         /// <summary>查一次最新版本（先 GitHub，连不上再查 Gitee）。</summary>
         internal static Dictionary<string, object> AppUpdateCheckNow()
         {
+#if KOKOMI_TEST
+            return new Dictionary<string, object> { { "error", "测试版不检查更新" } };
+#endif
             string cur = AppCurrentVersion();
             string ghErr, geErr;
             var res = AppFetchLatest(true, cur, out ghErr);
@@ -278,7 +290,7 @@ namespace TiefseeFilterApp
                     { "version", cur }, { "build", AppBuildTime() }, { "auto_check", _auAuto }, { "info", info }, { "newer", newer },
                     { "latest", info != null ? GetStr(info, "latest", "") : "" }, { "notified", _auNotified },
                     { "busy", _auBusy == 1 }, { "progress", _auProgress }, { "error", _auError }, { "ready", _auReady != null && File.Exists(_auReady) },
-                    { "need_perm", _auNeedPerm }, { "github", AppGithubPage }, { "gitee", AppGiteePage }, { "pc_github", PcGithubPage }, { "pc_gitee", PcGiteePage }
+                    { "need_perm", _auNeedPerm }, { "test", AppIsTest }, { "github", AppGithubPage }, { "gitee", AppGiteePage }, { "pc_github", PcGithubPage }, { "pc_gitee", PcGiteePage }
                 };
             }
         }

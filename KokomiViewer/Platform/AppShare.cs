@@ -172,18 +172,47 @@ namespace TiefseeFilterApp
         private static int GalTomatoVersion { get { lock (_galTomato) return _galTomatoVersion; } }
 
         /// <summary>值得检查的图：读完元数据、没有元数据、不是动图、30KB 以上、约 450×450 以上（尺寸未知时照样查）。</summary>
-        private static bool GalTomatoCandidate(GalleryItem x)
+        private static bool GalTomatoCandidate(GalleryItem x) { return x.Checked && x.Source == "none" && GalTomatoMaybe(x); }
+        /// <summary>不用读元数据就能判断的那部分（文件大小、尺寸、是不是动图）。</summary>
+        private static bool GalTomatoMaybe(GalleryItem x)
         {
-            if (!x.Checked || x.Source != "none" || x.Anim == 'g' || x.Anim == 'w' || x.Mime == "image/gif" || x.Size < 30 * 1024) return false;
+            if (x.Anim == 'g' || x.Anim == 'w' || x.Mime == "image/gif" || x.Size < 30 * 1024) return false;
             if (x.W > 0 && x.H > 0 && ((long)x.W * x.H < 200000 || x.W > 4096 || x.H > 4096)) return false;
             return true;
+        }
+
+        // 列表里显示过、但当时元数据还没读完的图（新存进相册的图常常这样）：读完元数据再排进混淆检查。
+        // 以前直接跳过、之后也不会再排，要点开一次（当场读元数据）才会被查到。
+        private static readonly HashSet<int> _galTomatoWaitMeta = new HashSet<int>();
+
+        /// <summary>一张图的元数据刚读完（后台读 / 看图时当场读）：显示过、在等它的话现在排进检查。调用时不要拿着 _galLock。</summary>
+        private static void GalTomatoAfterMeta(GalleryItem it)
+        {
+            bool waited;
+            lock (_galTomatoQueue) waited = _galTomatoWaitMeta.Remove(it.Id);
+            if (waited) GalQueueTomato(new[] { it });
         }
 
         /// <summary>这一页里还没查过的图排进后台检查（最新看到的排最前）。</summary>
         private static void GalQueueTomato(IEnumerable<GalleryItem> page)
         {
-            var add = new List<int>();
-            foreach (var x in page) if (GalTomatoCandidate(x) && !GalTomatoChecked(x)) add.Add(x.Id);
+            var add = new List<int>(); var wait = new List<int>();
+            foreach (var x in page)
+            {
+                if (GalTomatoCandidate(x)) { if (!GalTomatoChecked(x)) add.Add(x.Id); }
+                else if (!x.Checked && GalTomatoMaybe(x)) wait.Add(x.Id);   // 元数据还没读完：读完再说
+            }
+            if (wait.Count > 0)
+            {
+                lock (_galTomatoQueue) { if (_galTomatoWaitMeta.Count > 5000) _galTomatoWaitMeta.Clear(); foreach (int id in wait) _galTomatoWaitMeta.Add(id); }
+                // 刚好在这期间读完的（读完时还不在等的名单里）：现在补上
+                foreach (var x in page)
+                {
+                    if (!x.Checked || !wait.Contains(x.Id)) continue;
+                    bool removed; lock (_galTomatoQueue) removed = _galTomatoWaitMeta.Remove(x.Id);
+                    if (removed && GalTomatoCandidate(x) && !GalTomatoChecked(x)) add.Add(x.Id);
+                }
+            }
             if (add.Count == 0) return;
             bool start = false;
             lock (_galTomatoQueue)
@@ -218,7 +247,7 @@ namespace TiefseeFilterApp
                     var it = GalGet(id);
                     if (it == null || GalTomatoChecked(it)) continue;
                     done++;
-                    if (GalTomatoDetect(it, false) != null) found++;
+                    if (GalTomatoDetect(it, false) != null) { found++; try { GalNotify?.Invoke(); } catch { } }   // 认出来了：网页马上换成还原后的样子，不用等下一轮查状态
                 }
                 catch (Exception ex) { LogWarn("检查混淆图：" + ex.Message); }
             }
