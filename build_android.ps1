@@ -1,4 +1,4 @@
-param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug', [switch]$Install, [string[]]$Props = @(), [string]$Tools = 'W:\Android')
+param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug', [switch]$Install, [switch]$Test, [string[]]$Props = @(), [string]$Tools = 'W:\Android')
 # Build the Android app (KokomiViewer). Needs: .NET 10 SDK with the android workload, JDK 17, Android SDK.
 # -Tools: a folder with dotnet\ (portable .NET SDK), jdk\ and sdk\ (Android SDK) inside.
 # The Android resource compiler (aapt2) cannot handle non-ASCII paths, so the build goes through an ASCII
@@ -8,6 +8,9 @@ param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug', [switch
 #   - the standalone Android repository (KokomiViewer, shared code in shared\src, shared\web, shared\assets)
 # -Install: also install the APK on the phone connected by USB (needs USB debugging).
 # -Props: extra MSBuild properties, e.g. -Props 'KokomiWebDebug=true'
+# -Test: test build (Release unless -Configuration is given): package com.kokomichan.imagefinder.test, named "Kokomi test" on the phone,
+#   installs next to the real app with its own data, signed with the local debug key, no update check.
+#   It uses the normal bin\<Configuration> / obj\<Configuration> folders and cleans them first (publish_android.ps1 cleans them too).
 # Release builds made by this script are signed with the local debug key (for testing). Use publish_android.ps1 for the real release.
 $ErrorActionPreference = 'Stop'
 $env:DOTNET_ROOT = "$Tools\dotnet"
@@ -27,10 +30,17 @@ if (-not (Test-Path -LiteralPath $link)) {
   if (-not (Test-Path -LiteralPath $link)) { throw "could not create junction $link" }
 }
 $proj = "$link\$rel\KokomiViewer.csproj"
+$appId = 'com.kokomichan.imagefinder'
+if ($Test) {
+  if (-not $PSBoundParameters.ContainsKey('Configuration')) { $Configuration = 'Release' }
+  $appId = 'com.kokomichan.imagefinder.test'
+  $Props = @($Props) + @('KokomiTest=true')
+}
 $extra = @($Props | Where-Object { $_ } | ForEach-Object { "-p:$_" })
+if ($Test) { foreach ($d in @("$here\KokomiViewer\bin\$Configuration", "$here\KokomiViewer\obj\$Configuration", "$here\KokomiViewer\bin\Test", "$here\KokomiViewer\obj\Test")) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } } }
 & "$Tools\dotnet\dotnet.exe" build $proj -f net10.0-android -c $Configuration "-p:AndroidSdkDirectory=$Tools\sdk" "-p:JavaSdkDirectory=$Tools\jdk" @extra -nologo -v:minimal
 if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-$apk = Get-ChildItem -Path "$link\$rel\bin\$Configuration\net10.0-android" -Filter '*-Signed.apk' | Select-Object -First 1
+$apk = Get-ChildItem -Path "$link\$rel\bin\$Configuration\net10.0-android" -Filter "$appId-Signed.apk" | Select-Object -First 1
 "APK: $($apk.FullName) ($([math]::Round($apk.Length / 1MB, 1)) MB)"
 if ($Install) {
   & "$Tools\sdk\platform-tools\adb.exe" install -r --no-incremental $apk.FullName
