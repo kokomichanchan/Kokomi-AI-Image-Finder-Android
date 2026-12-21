@@ -16,8 +16,8 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>KokomiViewer</RootNamespace>
     <ApplicationId>com.kokomichan.imagefinder</ApplicationId>
-    <ApplicationVersion>1000000</ApplicationVersion>
-    <ApplicationDisplayVersion>1.00</ApplicationDisplayVersion>
+    <ApplicationVersion>1001000</ApplicationVersion>
+    <ApplicationDisplayVersion>1.01</ApplicationDisplayVersion>
     <DefineConstants>$(DefineConstants);KOKOMI_ANDROID</DefineConstants>
     <!-- 测试正式版配置时：-p:KokomiWebDebug=true 让电脑上的 Chrome 能检查网页（发布的版本不带） -->
     <DefineConstants Condition="'$(KokomiWebDebug)' == 'true'">$(DefineConstants);KOKOMI_WEBDEBUG</DefineConstants>
@@ -29,6 +29,18 @@
     <TrimMode>partial</TrimMode>
     <!-- 调试版也把程序本体打进安装包（默认要配合 IDE 推送），这样拷到手机上直接装就能用 -->
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+  </PropertyGroup>
+
+  <!-- 测试版：-p:KokomiTest=true（build_android.ps1 -Test）。另一个包名，和正式版并排装在手机上、数据各管各的，
+       用本机调试钥匙签名（不用正式钥匙的密码），不检查更新，电脑上的 Chrome 能检查网页。正式版发布后把测试版卸载就行。 -->
+  <PropertyGroup Condition="'$(KokomiTest)' == 'true'">
+    <ApplicationId>com.kokomichan.imagefinder.test</ApplicationId>
+    <ApplicationDisplayVersion>测试版</ApplicationDisplayVersion>
+    <DefineConstants>$(DefineConstants);KOKOMI_TEST;KOKOMI_WEBDEBUG</DefineConstants>
+    <AndroidManifestPlaceholders>appLabel=扣扣米 测试版</AndroidManifestPlaceholders>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(KokomiTest)' != 'true'">
+    <AndroidManifestPlaceholders>appLabel=@string/app_name</AndroidManifestPlaceholders>
   </PropertyGroup>
 
   <PropertyGroup>

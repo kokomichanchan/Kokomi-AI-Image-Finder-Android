@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <application android:usesCleartextTraffic="true" android:allowBackup="true" android:icon="@mipmap/appicon" android:label="@string/app_name" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
+  <application android:usesCleartextTraffic="true" android:allowBackup="true" android:icon="@mipmap/appicon" android:label="${appLabel}" android:roundIcon="@mipmap/appicon_round" android:supportsRtl="true">
   </application>
   <queries>
     <package android:name="app.takoma.android" />

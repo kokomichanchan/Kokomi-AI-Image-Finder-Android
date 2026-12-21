@@ -23,7 +23,8 @@ namespace KokomiViewer
     /// 网页通过 KokomiNative 调用这里（选图、复制、保存、分享、解混淆、生成混淆图），图片和页面都从 https://app.kokomi.local/ 这个本地地址拦截返回。
     /// 也可以在相册 / QQ / 文件管理里「分享」图片到本 App。
     /// </summary>
-    [Activity(Label = "@string/app_name", MainLauncher = true, Exported = true, LaunchMode = LaunchMode.SingleTop,
+    [Activity(MainLauncher = true,   // 名字用 AndroidManifest 里 application 的（测试版叫「扣扣米 测试版」）
+        Exported = true, LaunchMode = LaunchMode.SingleTop,
         Theme = "@android:style/Theme.Material.NoActionBar",
         ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.UiMode)]
     [IntentFilter(new[] { Intent.ActionSend }, Categories = new[] { Intent.CategoryDefault }, DataMimeType = "image/*")]
@@ -902,7 +903,11 @@ namespace KokomiViewer
     [ContentProvider(new[] { Authority }, Exported = false, GrantUriPermissions = true)]
     public class ShareFileProvider : ContentProvider
     {
+#if KOKOMI_TEST
+        public const string Authority = "com.kokomichan.imagefinder.test.files";   // 测试版和正式版并排装，地址不能一样
+#else
         public const string Authority = "com.kokomichan.imagefinder.files";
+#endif
 
         private string Resolve(Android.Net.Uri uri)
         {
