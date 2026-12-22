@@ -71,7 +71,7 @@
   .dsec-head { display: flex; align-items: center; gap: 6px; font-size: 13.5px; font-weight: 700; margin-bottom: 6px; }
   .dcopy { margin-left: auto; font-size: 12.5px; padding: 4px 11px; color: var(--muted); }
   .dsec.pos .dsec-head { color: var(--text); } .dsec.neg .dsec-head { color: var(--peach); } .dsec.chars .dsec-head { color: var(--violet); }
-  .dsec.lora .dsec-head { color: var(--blue); } .dsec.params .dsec-head { color: var(--muted); }
+  .dsec.lora .dsec-head { color: var(--blue); } .dsec.params .dsec-head { color: var(--muted); } .dsec.gens .dsec-head { color: var(--accent); }
   .dtext { font-size: 14px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
   .dchar + .dchar { border-top: 1px dashed var(--border); padding-top: 7px; margin-top: 7px; }
   .dchar-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--faint); margin-bottom: 3px; }
@@ -301,6 +301,7 @@ function detailHtml(it, d) {
     ).join('') + `</div>`;
   }
   if (d.loras && d.loras.length) h += `<div class='dsec lora'><div class='dsec-head'>LoRA (${d.loras.length})</div>` + d.loras.map(l => `<span class='lora-chip'>${esc(l.name)}${l.weight ? `<b>×${esc(l.weight)}</b>` : ''}</span>`).join('') + `</div>`;
+  if (d.gens && d.gens.length) h += `<div class='dsec gens'><div class='dsec-head'>生成方式</div><div class='pgrid'>` + d.gens.map(g => `<span class='pk'>${esc(g.name)}</span><span class='pv'>${esc(g.info || '用了')}</span>`).join('') + `</div></div>`;
   if (d.params && d.params.length) h += `<div class='dsec params'><div class='dsec-head'>参数</div><div class='pgrid'>` + d.params.map(p => `<span class='pk'>${esc(p[0])}</span><span class='pv'>${esc(p[1])}</span>`).join('') + `</div></div>`;
   const raw = d.raw || it.prompt;
   if (raw) h += `<details class='draw'><summary>原始元数据文本<button class='dcopy' onclick="event.preventDefault(); event.stopPropagation(); copyAll()">复制全部</button></summary><div class='dsec'><div class='dtext'>${esc(raw)}</div></div></details>`;
