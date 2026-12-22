@@ -16,8 +16,8 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>KokomiViewer</RootNamespace>
     <ApplicationId>com.kokomichan.imagefinder</ApplicationId>
-    <ApplicationVersion>1001000</ApplicationVersion>
-    <ApplicationDisplayVersion>1.01</ApplicationDisplayVersion>
+    <ApplicationVersion>2000000</ApplicationVersion>
+    <ApplicationDisplayVersion>2.0</ApplicationDisplayVersion>
     <DefineConstants>$(DefineConstants);KOKOMI_ANDROID</DefineConstants>
     <!-- 测试正式版配置时：-p:KokomiWebDebug=true 让电脑上的 Chrome 能检查网页（发布的版本不带） -->
     <DefineConstants Condition="'$(KokomiWebDebug)' == 'true'">$(DefineConstants);KOKOMI_WEBDEBUG</DefineConstants>
@@ -66,6 +66,7 @@
     <Compile Include="$(KokomiShared)src\TokenCount.cs" Link="Shared\TokenCount.cs" />
     <Compile Include="$(KokomiShared)src\TomatoScramble.cs" Link="Shared\TomatoScramble.cs" />
     <Compile Include="$(KokomiShared)src\SimHash.cs" Link="Shared\SimHash.cs" />
+    <Compile Include="$(KokomiShared)src\SearchTerms.cs" Link="Shared\SearchTerms.cs" />
     <!-- 相册图库的页面 = 电脑版「手机访问」的手机网页（同一份文件） -->
     <AndroidAsset Include="$(KokomiShared)web\mobile.html" Link="Assets\www\gallery.html" />
     <EmbeddedResource Include="$(KokomiShared)assets\tokenizer\clip_merges.txt.gz" LogicalName="TiefseeFilterApp.tok.clip_merges.gz" />
