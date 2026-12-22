@@ -29,6 +29,7 @@ namespace TiefseeFilterApp
         public char Anim;                          // 'g' GIF 动图 / 'w' WebP 动图 / '-' 不是 / '\0' 没查
         public int PhVer;                          // 过滤图判断结果按版本缓存（GalleryPh.cs）
         public string PhRule, PhExcRule;
+        public bool FromTomato;                    // 来源 / 模型 / 提示词是从还原后的混淆图里读出来的（原文件里没有）
     }
 
     /// <summary>
@@ -131,7 +132,7 @@ namespace TiefseeFilterApp
                         long taken = iTaken >= 0 ? c.GetLong(iTaken) : 0;
                         it.Time = taken > 0 ? taken : it.Mtime * 1000;
                         string[] row;
-                        if (_galCache.TryGetValue(GalKey(it), out row)) GalApply(it, row[0], row[1], row[2]);
+                        if (_galCache.TryGetValue(GalKey(it), out row)) { GalApply(it, row[0], row[1], row[2]); GalTomatoApplyLocked(it); }
                         if (it.Mime == "image/gif" || it.Mime == "image/webp") it.Anim = GalAnimOf(it); else it.Anim = '-';
                         list.Add(it);
                     }
@@ -226,6 +227,28 @@ namespace TiefseeFilterApp
             }
         }
 
+        /// <summary>混淆图还原后读得出参数：来源 / 模型 / 提示词按还原后的算（筛选、搜索、张数、参数都跟着）；不当成混淆图了就改回无元数据。调用时持有 _galLock。返回有没有变化。</summary>
+        private static bool GalTomatoApplyLocked(GalleryItem it)
+        {
+            var t = GalTomatoOf(it);
+            bool has = t != null && t.Source != "none";
+            if (has ? it.Source != "none" && !it.FromTomato : !it.FromTomato) return false;
+            if (has && it.FromTomato && it.Source == t.Source && it.Model == t.Model && it.Prompt == t.Prompt) return false;
+            GalApply(it, has ? t.Source : "none", has ? t.Model : "", has ? t.Prompt : "");
+            it.FromTomato = has; it.PhVer = 0;
+            return true;
+        }
+
+        /// <summary>刚认出混淆图 / 撤销以后调用：用到列表上，并把步数、种子、生成方式这些排进后台读。</summary>
+        private static void GalTomatoSync(GalleryItem it)
+        {
+            bool changed;
+            lock (_galLock) { changed = GalTomatoApplyLocked(it); if (changed) _galWatch++; }
+            if (!changed) return;
+            Interlocked.Increment(ref _galPhVer);
+            GalStartPrmIndex();
+        }
+
         /// <summary>缓存的提示词里负向从「[UC] 」行（NAI / ComfyUI）或「Negative prompt:」（WebUI 写法）开始。</summary>
         private static string PositivePart(string p)
         {
@@ -264,7 +287,7 @@ namespace TiefseeFilterApp
                     string src = string.IsNullOrEmpty(meta.Source) ? "none" : meta.Source;
                     lock (_galLock)
                     {
-                        GalApply(it, src, meta.Model, meta.Prompt);
+                        GalApply(it, src, meta.Model, meta.Prompt); GalTomatoApplyLocked(it);
                         _galCache[GalKey(it)] = new[] { src, meta.Model ?? "", meta.Prompt ?? "" };
                         _galDone++;
                         _galPendingLines.Add(GalKey(it) + "\t" + src + "\t" + TsvEsc(meta.Model) + "\t" + TsvEsc(meta.Prompt));
@@ -410,7 +433,7 @@ namespace TiefseeFilterApp
                     r = new Dictionary<string, object> { { "app", "phone" }, { "version", "" }, { "run_id", _galRunId }, { "library", new Dictionary<string, object> { { "name", "手机相册" }, { "path", "" } } }, { "libraries", new List<object>() }, { "can_switch", false } };
                     break;
                 case "/api/scan_status": r = GalStatus(); break;
-                case "/api/facets": r = GalFacets(); break;
+                case "/api/facets": r = GalFacets(QueryStr(query, "source")); break;
                 case "/api/query": r = GalQuery(b); break;
                 case "/api/prompt_detail": r = GalDetail(QueryInt(query, "id")); break;
                 case "/api/star": r = GalStar(b); break;
@@ -420,6 +443,16 @@ namespace TiefseeFilterApp
                 default: r = new Dictionary<string, object> { { "error", "手机上没有这个功能：" + path } }; break;
             }
             return NewJson().Serialize(r);
+        }
+
+        private static string QueryStr(string query, string key)
+        {
+            foreach (string part in (query ?? "").Split('&'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq > 0 && part.Substring(0, eq) == key) return Uri.UnescapeDataString(part.Substring(eq + 1));
+            }
+            return "";
         }
 
         private static int QueryInt(string query, string key)
@@ -434,15 +467,19 @@ namespace TiefseeFilterApp
 
         private static Dictionary<string, object> GalStats(List<GalleryItem> all)
         {
-            int nai = 0, comfy = 0, other = 0, none = 0, filtered = 0, shown = 0;
+            int nai = 0, comfy = 0, other = 0, none = 0, filtered = 0, shown = 0; var gens = new int[GenCodes.Length];
             bool on = GalPhFilterOn;
             foreach (var x in all)
             {
                 if (GalPhRuleOf(x) != null) { filtered++; if (on) continue; }   // 总开关打开时命中的图只算在「过滤图」里
                 shown++;
+                string gc = GalGenOf(x);
+                if (!string.IsNullOrEmpty(gc)) for (int i = 0; i < gens.Length; i++) if (gc.IndexOf(GenCodes[i]) >= 0) gens[i]++;
                 if (x.Source == "novelai") nai++; else if (x.Source == "comfyui") comfy++; else if (x.Source == "other_ai") other++; else none++;
             }
-            return new Dictionary<string, object> { { "all", shown }, { "novelai", nai }, { "comfyui", comfy }, { "other_ai", other }, { "none", none }, { "filtered", filtered } };
+            var st = new Dictionary<string, object> { { "all", shown }, { "novelai", nai }, { "comfyui", comfy }, { "other_ai", other }, { "none", none }, { "filtered", filtered } };
+            for (int i = 0; i < gens.Length; i++) st[GenSourceName(GenCodes[i])] = gens[i];
+            return st;
         }
 
         private static Dictionary<string, object> GalStatus()
@@ -456,21 +493,26 @@ namespace TiefseeFilterApp
                     { "meta_done", _galDone }, { "meta_total", _galTotal }, { "perm", _galPerm }, { "need_perm", _galPerm == "denied" }, { "error", _galError },
                     { "anim_count", _gal.Count(x => x.Anim == 'g' || x.Anim == 'w') },
                     { "tomato_count", GalTomatoCount(_gal) }, { "tomato_version", GalTomatoVersion },
-                    { "ph_filter", GalPhFilterOn }, { "ph_version", GalPhVersion }, { "ph_params_done", _galPrmDone }, { "ph_params_total", _galPrmTotal }, { "ph_params_running", _galPrmRunning }
+                    { "ph_filter", GalPhFilterOn }, { "ph_version", GalPhVersion }, { "ph_params_done", _galPrmDone }, { "ph_params_total", _galPrmTotal }, { "ph_params_running", _galPrmRunning }, { "gen_version", GalPhVersion }
                 };
             }
         }
 
-        private static Dictionary<string, object> GalFacets()
+        /// <summary>模型 / 文件夹的张数。source = 选着的来源：只数这个来源里的图，和列出来的张数一致（同电脑版）。</summary>
+        private static Dictionary<string, object> GalFacets(string source)
         {
+            if (string.IsNullOrEmpty(source)) source = "all";
             var fam = new Dictionary<string, int[]>();
+            var inSrc = new List<GalleryItem>();
             int starred = 0;
+            bool phOn = GalPhFilterOn; char genCode = GenCodeOf(source);
             lock (_galLock)
             {
                 foreach (var x in _gal)
                 {
-                    if (GalPhHidden(x)) continue;
                     if (IsStarred(x)) starred++;
+                    if (!GalInSource(x, source, genCode, phOn)) continue;
+                    inSrc.Add(x);
                     if (x.Source == "none" || string.IsNullOrEmpty(x.Family)) continue;
                     string k = x.Source + "\u0001" + x.Family;
                     int[] c; if (!fam.TryGetValue(k, out c)) fam[k] = c = new int[1];
@@ -485,16 +527,13 @@ namespace TiefseeFilterApp
                 list.Add(new Dictionary<string, object> { { "source", p[0] }, { "family", p[1] }, { "count", kv.Value[0] }, { "rank", rank } });
             }
             var folders = new List<object>();
-            lock (_galLock)
+            foreach (var g in inSrc.GroupBy(x => x.RelPath).OrderByDescending(g => g.Count()))
             {
-                foreach (var g in _gal.GroupBy(x => x.RelPath).OrderByDescending(g => g.Count()))
-                {
-                    if (string.IsNullOrEmpty(g.Key)) continue;
-                    string bucket = g.First().Bucket;
-                    folders.Add(new Dictionary<string, object> { { "key", g.Key }, { "name", FolderLabel(g.Key, bucket) }, { "path", g.Key.TrimEnd('/') }, { "count", g.Count() } });
-                }
+                if (string.IsNullOrEmpty(g.Key)) continue;
+                string bucket = g.First().Bucket;
+                folders.Add(new Dictionary<string, object> { { "key", g.Key }, { "name", FolderLabel(g.Key, bucket) }, { "path", g.Key.TrimEnd('/') }, { "count", g.Count() } });
             }
-            return new Dictionary<string, object> { { "families", list }, { "starred", starred }, { "folders", folders } };
+            return new Dictionary<string, object> { { "source", source }, { "families", list }, { "starred", starred }, { "folders", folders } };
         }
 
         /// <summary>常见文件夹换成好认的名字（QQ、微信、截图、相机、下载……），其它用相册里显示的名字。</summary>
@@ -522,20 +561,15 @@ namespace TiefseeFilterApp
             return s;
         }
 
-        /// <summary>搜索词：空格隔开的几个词都要出现在正向提示词里（不分大小写）；加了引号的词按整段找。</summary>
-        private static List<string> SearchTerms(string q)
+        /// <summary>这张图算不算在选着的来源里（列表和张数共用）。调用时要拿着 _galLock。</summary>
+        private static bool GalInSource(GalleryItem x, string source, char genCode, bool phOn)
         {
-            var terms = new List<string>();
-            q = (q ?? "").Trim().ToLowerInvariant().Replace('“', '"').Replace('”', '"');
-            int i = 0;
-            while (i < q.Length)
-            {
-                if (char.IsWhiteSpace(q[i])) { i++; continue; }
-                if (q[i] == '"') { int j = q.IndexOf('"', i + 1); if (j < 0) j = q.Length; string t = q.Substring(i + 1, j - i - 1).Trim(); if (t.Length > 0) terms.Add(t); i = j + 1; continue; }
-                int k = i; while (k < q.Length && !char.IsWhiteSpace(q[k])) k++;
-                terms.Add(q.Substring(i, k - i)); i = k;
-            }
-            return terms;
+            if (source == "filtered") return GalPhRuleOf(x) != null;
+            if (phOn && GalPhRuleOf(x) != null) return false;   // 总开关打开：命中过滤规则的图只在「过滤图」里出现
+            if (source == "anim") return x.Anim == 'g' || x.Anim == 'w';
+            if (genCode != '\0') { string gc = GalGenOf(x); return gc != null && gc.IndexOf(genCode) >= 0; }
+            if (source == "tomato") return GalTomatoOf(x) != null;
+            return source == "meta" ? x.Source != "none" : source == "all" || x.Source == source;
         }
 
         private static Dictionary<string, object> GalQuery(Dictionary<string, object> b)
@@ -546,24 +580,21 @@ namespace TiefseeFilterApp
             string famPrefix = famGroup ? family.Substring(0, family.Length - 1) : family;
             bool starOnly = GetBool(b, "starred_only");
             var keep = GetIntSet(b, "keep_ids");
-            var terms = SearchTerms(GetStr(b, "prompt", ""));
+            var terms = ParseSearchTerms(GetStr(b, "prompt", ""));   // 写法和电脑版一样（共用 SearchTerms.cs）
             int page = Math.Max(1, GetInt(b, "page", 1)), size = Math.Max(1, Math.Min(200, GetInt(b, "page_size", 60)));
             int simTo = GetInt(b, "similar_to", -1);
             if (simTo > 0) return GalSimilarQuery(b, simTo, page, size);
             List<GalleryItem> res;
             Dictionary<string, long> stars;
-            bool phOn = GalPhFilterOn;
+            bool phOn = GalPhFilterOn && !starOnly;   // 自己加了星标的图不受过滤规则影响（同电脑版）
+            char genCode = GenCodeOf(source);
             lock (_galLock)
             {
                 stars = new Dictionary<string, long>(_galStars ?? new Dictionary<string, long>());   // 拷一份：后面在锁外面读，打星标会同时改原来那份
                 res = _gal.Where(x =>
                 {
                     if (starOnly && !stars.ContainsKey(StarKey(x)) && !keep.Contains(x.Id)) return false;
-                    if (source == "filtered") { if (GalPhRuleOf(x) == null) return false; }
-                    else if (phOn && GalPhRuleOf(x) != null) return false;   // 总开关打开：命中过滤规则的图只在「过滤图」里出现
-                    if (source == "anim") { if (x.Anim != 'g' && x.Anim != 'w') return false; }
-                    else if (source == "tomato") { if (GalTomatoOf(x) == null) return false; }
-                    else if (source != "filtered" && (source == "meta" ? x.Source == "none" : source != "all" && x.Source != source)) return false;
+                    if (!GalInSource(x, source, genCode, phOn)) return false;
                     if (family.Length > 0)
                     {
                         // 「NAI V5*」= NAI V5 的全部型号（后面必须是空格或括号，所以 V4 不含 V4.5）
@@ -571,12 +602,11 @@ namespace TiefseeFilterApp
                         else if (x.Family != family) return false;
                     }
                     if (folder.Length > 0 && x.RelPath != folder) return false;
-                    foreach (string t in terms)
+                    if (terms.Count > 0 && (scope == "neg" ? x.NegLower.Length == 0 : x.PosLower.Length == 0 && (scope != "all" || x.NegLower.Length == 0))) return false;   // 搜东西时不列没有提示词的图
+                    foreach (var t in terms)
                     {
-                        bool hit = scope == "neg" ? x.NegLower.IndexOf(t, StringComparison.Ordinal) >= 0
-                            : scope == "all" ? x.PosLower.IndexOf(t, StringComparison.Ordinal) >= 0 || x.NegLower.IndexOf(t, StringComparison.Ordinal) >= 0
-                            : x.PosLower.IndexOf(t, StringComparison.Ordinal) >= 0;
-                        if (!hit) return false;
+                        bool hit = (scope != "neg" && TermInText(x.PosLower, t, 0, x.PosLower.Length)) || ((scope == "neg" || scope == "all") && TermInText(x.NegLower, t, 0, x.NegLower.Length));
+                        if (hit == t.Not) return false;
                     }
                     return true;
                 }).ToList();
@@ -591,6 +621,8 @@ namespace TiefseeFilterApp
                 case "star_old": res = res.OrderBy(x => { long v = starAt(x); return v == 0 ? long.MaxValue : v; }).ToList(); break;
             }
             int pages = Math.Max(1, (res.Count + size - 1) / size);
+            int jump = GetInt(b, "jump_id", -1);   // 回到上次看的那张图所在的页（中间新存了图也能找到）
+            if (jump > 0) { int at = res.FindIndex(x => x.Id == jump); if (at >= 0) page = at / size + 1; }
             if (page > pages) page = pages;
             var items = new List<object>();
             var pageItems = res.Skip((page - 1) * size).Take(size).ToList();
@@ -608,7 +640,7 @@ namespace TiefseeFilterApp
                 { "date", DateTimeOffset.FromUnixTimeMilliseconds(x.Time).ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) },
                 { "mtime", x.Mtime }, { "size", x.Size }, { "w", x.W }, { "h", x.H }, { "starred", stars.ContainsKey(StarKey(x)) }, { "prompt", pr }, { "checked", x.Checked },
                 { "anim", x.Anim == 'g' ? "gif" : x.Anim == 'w' ? "webp" : "" }, { "folder", FolderLabel(x.RelPath, x.Bucket) }, { "tomato", GalTomatoOf(x) != null },
-                { "ph", GalPhRuleOf(x) ?? "" }, { "ph_exc", x.PhExcRule ?? "" }
+                { "ph", GalPhRuleOf(x) ?? "" }, { "ph_exc", x.PhExcRule ?? "" }, { "gen", GalGenOf(x) ?? "" }
             };
         }
 
@@ -669,7 +701,7 @@ namespace TiefseeFilterApp
                         lock (_galLock)
                         {
                             string src = string.IsNullOrEmpty(m.Source) ? "none" : m.Source;
-                            GalApply(it, src, m.Model, m.Prompt);
+                            GalApply(it, src, m.Model, m.Prompt); GalTomatoApplyLocked(it);
                             if (_galCache != null) _galCache[GalKey(it)] = new[] { src, m.Model ?? "", m.Prompt ?? "" };
                             _galPendingLines.Add(GalKey(it) + "\t" + src + "\t" + TsvEsc(m.Model) + "\t" + TsvEsc(m.Prompt));
                         }
@@ -693,6 +725,7 @@ namespace TiefseeFilterApp
         private static Dictionary<string, object> GalReadDetail(GalleryItem it, ImageRecord rec = null)
         {
             if (rec == null) rec = new ImageRecord { id = it.Id, path = it.Path, name = it.Name, source = it.Source, model = it.Model, prompt = it.Prompt, size = it.Size, model_lower = it.Model.ToLowerInvariant() };
+            if (it.FromTomato && rec.path == it.Path) { var tm = GalTomatoOf(it); if (tm != null && File.Exists(tm.File)) rec.path = tm.File; }   // 参数在还原后的图里
             ParcelFileDescriptor pfd = null;
             string keep = rec.path;
             try

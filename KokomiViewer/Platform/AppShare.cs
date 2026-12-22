@@ -303,6 +303,7 @@ namespace TiefseeFilterApp
             catch { }
             try { File.Delete(GalTomatoThumbPath(it)); } catch { }
             lock (_galTomato) GalTomatoSaveLocked(key, info);
+            GalTomatoSync(it);
             return info;
         }
 
@@ -332,9 +333,9 @@ namespace TiefseeFilterApp
         /// <summary>/api/tomato_flags {ids}：这些图里哪些已经认出是混淆图（网页看到 tomato_version 变了时问）。</summary>
         private static Dictionary<string, object> GalTomatoFlags(HashSet<int> ids)
         {
-            var hit = new List<int>();
-            foreach (int id in ids) { var it = GalGet(id); if (it != null && GalTomatoOf(it) != null) hit.Add(id); }
-            return new Dictionary<string, object> { { "ok", true }, { "ids", hit } };
+            var hit = new List<int>(); var items = new List<object>();
+            foreach (int id in ids) { var it = GalGet(id); if (it == null || GalTomatoOf(it) == null) continue; hit.Add(id); if (it.FromTomato) items.Add(GalTomatoItem(it)); }
+            return new Dictionary<string, object> { { "ok", true }, { "ids", hit }, { "items", items } };
         }
 
         /// <summary>/api/app/tomato {id, force, off}：看图时问这张是不是混淆图；force = 手动解混淆；off = 不当成混淆图了。</summary>
@@ -347,24 +348,31 @@ namespace TiefseeFilterApp
             {
                 lock (_galTomato) GalTomatoSaveLocked(key, null);
                 try { File.Delete(GalTomatoThumbPath(it)); } catch { }
-                return new Dictionary<string, object> { { "tomato", false } };
+                GalTomatoSync(it);
+                return new Dictionary<string, object> { { "tomato", false }, { "item", GalTomatoItem(it) } };
             }
             if (!force)
             {
-                lock (_galTomato) { GalTomatoLoadLocked(); GalTomatoInfo t; if (_galTomato.TryGetValue(key, out t)) return TomatoJson(t); }
+                lock (_galTomato) { GalTomatoLoadLocked(); GalTomatoInfo t; if (_galTomato.TryGetValue(key, out t)) return TomatoJson(it, t); }
                 if (!GalTomatoCandidate(it)) return new Dictionary<string, object> { { "tomato", false } };
             }
             if (it.Mime == "image/gif") return new Dictionary<string, object> { { "error", "GIF 动图没法解混淆" } };
-            try { return TomatoJson(GalTomatoDetect(it, force)); }
+            try { return TomatoJson(it, GalTomatoDetect(it, force)); }
             catch (Exception ex) { return new Dictionary<string, object> { { "error", ex.Message.StartsWith("没法", StringComparison.Ordinal) ? ex.Message : "解混淆失败：" + ex.Message } }; }
         }
 
-        private static Dictionary<string, object> TomatoJson(GalTomatoInfo t)
+        // 参数变了以后的列表项（网页拿来更新这一张）
+        private static Dictionary<string, object> GalTomatoItem(GalleryItem it)
+        {
+            lock (_galLock) return GalItemJson(it, _galStars ?? new Dictionary<string, long>());
+        }
+
+        private static Dictionary<string, object> TomatoJson(GalleryItem it, GalTomatoInfo t)
         {
             if (t == null) return new Dictionary<string, object> { { "tomato", false } };
             string family = "";
             if (t.Source != "none") { try { family = ModelFamilyOf(new ImageRecord { source = t.Source, model = t.Model, model_lower = t.Model.ToLowerInvariant(), prompt = t.Prompt }) ?? ""; } catch { } }
-            return new Dictionary<string, object> { { "tomato", true }, { "source", t.Source }, { "model", t.Model }, { "family", family }, { "manual", t.Manual }, { "ratio", t.Ratio } };
+            return new Dictionary<string, object> { { "tomato", true }, { "source", t.Source }, { "model", t.Model }, { "family", family }, { "manual", t.Manual }, { "ratio", t.Ratio }, { "item", GalTomatoItem(it) } };
         }
     }
 }

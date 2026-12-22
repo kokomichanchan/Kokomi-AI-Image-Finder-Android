@@ -468,7 +468,7 @@ namespace TiefseeFilterApp
         internal static string PcDownloadImage(PcLinkInfo pc, int id, string cacheRoot, out string name)
         {
             string mime;
-            using (var s = PcStream(pc, "/api/img?id=" + id + "&dl=1", out mime, out name))
+            using (var s = PcStream(pc, "/api/img?id=" + id + "&par=1&dl=1", out mime, out name))
             {
                 if (s == null) return null;
                 string dir = System.IO.Path.Combine(cacheRoot, "work", "pcimg");

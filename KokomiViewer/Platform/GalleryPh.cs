@@ -121,6 +121,14 @@ namespace TiefseeFilterApp
             return new Dictionary<string, object> { { "ok", true }, { "ph", it.PhRule ?? "" }, { "ph_exc", it.PhExcRule ?? "" } };
         }
 
+        // ---------- NAI 生成方式（图生图 / 放大增强 / 局部重绘 / 精准参考 / Vibe，识别见 PromptDetail.cs FillNaiGens） ----------
+        /// <summary>代号；null = 后台还没读到，空 = 普通文生图 / 不是 NAI。</summary>
+        private static string GalGenOf(GalleryItem x)
+        {
+            if (x == null || x.Source != "novelai") return "";
+            var p = GalPrmOf(x); return p != null ? p.Gen : null;
+        }
+
         // ---------- 后台读参数 ----------
         private static void GalPrmLoadLocked()
         {
@@ -133,7 +141,7 @@ namespace TiefseeFilterApp
                 {
                     var f = line.Split('\t');
                     if (f.Length < 10 || f[0].Length == 0) continue;
-                    var p = new PhParams { W = PrmInt(f[1]), H = PrmInt(f[2]), AW = PrmInt(f[3]), AH = PrmInt(f[4]), Steps = PrmDbl(f[5]), Cfg = PrmDbl(f[6]), Seed = f[7], Sampler = f[8], Software = f[9] };
+                    var p = new PhParams { W = PrmInt(f[1]), H = PrmInt(f[2]), AW = PrmInt(f[3]), AH = PrmInt(f[4]), Steps = PrmDbl(f[5]), Cfg = PrmDbl(f[6]), Seed = f[7], Sampler = f[8], Software = f[9], Gen = PrmGenFrom(f), GenOld = PrmGenIsOld(f) };
                     _galPrm[f[0]] = p;
                 }
             }
@@ -164,7 +172,7 @@ namespace TiefseeFilterApp
                     List<GalleryItem> ai;
                     lock (_galLock) ai = _gal.Where(x => x.Source != "none").ToList();
                     List<GalleryItem> todo;
-                    lock (_galPhLock) { GalPrmLoadLocked(); todo = ai.Where(x => !_galPrm.ContainsKey(GalKey(x))).ToList(); }
+                    lock (_galPhLock) { GalPrmLoadLocked(); todo = ai.Where(x => { PhParams p0; return !_galPrm.TryGetValue(GalKey(x), out p0) || ((p0.Gen == null || p0.GenOld) && x.Source == "novelai"); }).ToList(); } // 以前读的没有 NAI 生成方式这一栏：再读一次
                     _galPrmTotal = ai.Count; _galPrmDone = ai.Count - todo.Count;
                     if (todo.Count == 0) return;
                     _galPrmRunning = true;
@@ -176,14 +184,14 @@ namespace TiefseeFilterApp
                         try
                         {
                             var det = GalReadDetail(it);
-                            p = PhParamsFromDetail(det != null && det.ContainsKey("params") ? det["params"] as IEnumerable<object[]> : null, it.W > 0 ? it.W : -1, it.H > 0 ? it.H : -1);
+                            p = PhParamsFromDet(det, it.W > 0 ? it.W : -1, it.H > 0 ? it.H : -1);
                         }
                         catch { continue; }
                         lock (_galPhLock)
                         {
                             string key = GalKey(it);
                             _galPrm[key] = p;
-                            _galPrmPending.Add(key + "\t" + p.W + "\t" + p.H + "\t" + p.AW + "\t" + p.AH + "\t" + PrmNumTxt(p.Steps) + "\t" + PrmNumTxt(p.Cfg) + "\t" + PrmTxt(p.Seed) + "\t" + PrmTxt(p.Sampler) + "\t" + PrmTxt(p.Software));
+                            _galPrmPending.Add(key + "\t" + p.W + "\t" + p.H + "\t" + p.AW + "\t" + p.AH + "\t" + PrmNumTxt(p.Steps) + "\t" + PrmNumTxt(p.Cfg) + "\t" + PrmTxt(p.Seed) + "\t" + PrmTxt(p.Sampler) + "\t" + PrmTxt(p.Software) + "\t" + PrmGenText(p.Gen));
                             if (_galPrmPending.Count >= 50) GalPrmFlushLocked();
                         }
                         _galPrmDone++;
