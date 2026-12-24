@@ -36,10 +36,13 @@ namespace KokomiViewer
         private WebView _web;
         private bool _pageReady;
         private readonly List<string> _pendingJs = new List<string>();
-        private int _inputSeq;
+        // 整个程序共用、不随界面重开归零：以前界面重开后又从 1 开始编，再把缓存清掉，先分享进来的图就变成了后面那张
+        private static int _inputSeq;
+        private static bool _cacheCleaned;
         private const int ReqPhotos = 2;
         private const int ReqTrash = 3;
         private List<int> _trashIds;   // 正在等系统确认删除的图
+        private string _pageWanted = "";   // App 叫网页打开、还没开始的那一页
         private string _page = "";   // 现在显示的页面：gallery.html（相册图库）/ index.html（选图看参数）
 
         protected override void OnCreate(Bundle savedInstanceState)
@@ -82,7 +85,8 @@ namespace KokomiViewer
             st.AllowFileAccess = false;
             st.AllowContentAccess = false;
             st.TextZoom = 100;
-            _web.SetWebViewClient(new LocalClient(this));
+            var client = new LocalClient(this);
+            _web.SetWebViewClient(client);
             _web.SetWebChromeClient(new WebChromeClient());
             _web.AddJavascriptInterface(new Bridge(this), "KokomiNative");
             // 安卓 15 起 App 一律画满整个屏幕（状态栏、底部导航条下面也画），网页顶栏会和状态栏叠在一起。
@@ -101,6 +105,7 @@ namespace KokomiViewer
             // 安卓 13 起返回键 / 返回手势走这个回调（目标版本 36 起不再调用 OnBackPressed）
             if (Build.VERSION.SdkInt >= BuildVersionCodes.Tiramisu)
                 OnBackInvokedDispatcher.RegisterOnBackInvokedCallback(0, new BackInvoked(this));
+            client.WarmUp();
             // 平时打开 = 相册图库；从别的 App 分享图片进来 = 选图看参数
             LoadPage(IsShareIntent(Intent) ? "index.html" : "gallery.html");
             HandleIntent(Intent);
@@ -112,8 +117,17 @@ namespace KokomiViewer
             {
                 if (_page == page) return;
                 _page = page; _pageReady = false; _pendingJs.Clear();   // 上一页还没送出去的回答不要送给新的一页
+                _pageWanted = page;
                 _web.LoadUrl("https://" + Host + "/" + page);
             });
+        }
+
+        /// <summary>网页真的开始打开某一页了。不是 App 叫它打开的（网页自己在历史里退到了另一页）：把 _page 改成实际的，不然再按返回会以为已经在那一页、什么都不做。</summary>
+        internal void PageStarted(string page)
+        {
+            if (_pageWanted.Length > 0) { if (page == _pageWanted) _pageWanted = ""; return; }
+            if (page == _page) return;
+            _page = page; _pageReady = false; _pendingJs.Clear();
         }
 
         private static bool IsShareIntent(Intent i) { return i != null && (i.Action == Intent.ActionSend || i.Action == Intent.ActionSendMultiple); }
@@ -171,6 +185,25 @@ namespace KokomiViewer
             return pc != null ? Program.PcDownloadImage(pc, id, CacheDir.AbsolutePath, out name) : Program.GalleryFileForShare(id, CacheDir.AbsolutePath, out name);
         }
 
+        private static int _workSeq;
+        /// <summary>给这一次操作新建的工作文件夹（路径，还没建）：连着点几次、几张图同时处理时各用各的，不会写同一个文件。</summary>
+        private string NewWorkDir() { return System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "made", System.Threading.Interlocked.Increment(ref _workSeq).ToString()); }
+
+        /// <summary>这次操作用完的临时文件删掉（要分享的已经拷进 work/share 了）。删不掉也没关系，下次打开 App 会整个清掉。</summary>
+        private static void DropWork(string workDir, IEnumerable<string> files)
+        {
+            foreach (string f in files) { try { if (f != null) File.Delete(f); } catch { } }
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
+        }
+
+        private static readonly object _shareLock = new object();
+        /// <summary>把要分享的图放进 work/share。排队写：同一张图连着点几次时写的是同一个文件。先删再写：别的 App 正在读的那份能接着读完。</summary>
+        private static void CopyToShare(string file, string target)
+        {
+            if (string.Equals(System.IO.Path.GetFullPath(file), System.IO.Path.GetFullPath(target), StringComparison.Ordinal)) return;
+            lock (_shareLock) { File.Delete(target); File.Copy(file, target, true); }
+        }
+
         /// <summary>
         /// 图库里看图时的操作：share 分享（混淆图分享还原后的）/ share_clean 去掉参数再分享 / share_tomato 生成混淆图并分享 /
         /// save_tomato 生成混淆图存到相册 / save 存到手机（看电脑的图时）/ inspect 拿去「选图看参数」页。
@@ -179,13 +212,13 @@ namespace KokomiViewer
         {
             Task.Run(() =>
             {
+                string f = null, workDir = NewWorkDir();
                 try
                 {
                     if (what != "share") RunJs("kk.toast(" + Program.ToJson(what == "save" ? "正在保存…" : what == "inspect" ? "正在打开…" : what == "share_clean" || what == "save_clean" ? "正在去掉参数…" : what == "takoma" ? "正在打开 Takoma…" : "正在生成混淆图…") + ")");
                     string name;
-                    string f = GalleryFile(id, out name);
+                    f = GalleryFile(id, out name);
                     if (f == null) { RunJs("kk.toast('取不到这张图', 'err')"); return; }
-                    string workDir = System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "made");
                     if (what == "share") ShareFile(f, name);
                     else if (what == "takoma") ImportToTakoma(f, name);
                     else if (what == "share_clean" || what == "save_clean")
@@ -201,8 +234,9 @@ namespace KokomiViewer
                         string err;
                         string c = Program.MakeScrambledFile(f, name, workDir, out err);
                         if (c == null) { RunJs("kk.toast(" + Program.ToJson(err) + ", 'err')"); return; }
-                        if (what == "share_tomato") ShareFile(c, System.IO.Path.GetFileName(c));
-                        else RunJs("kk.toast(" + Program.ToJson(SaveToGallery(c, System.IO.Path.GetFileName(c)).Replace("已保存", "混淆图已保存")) + ", 'ok')");
+                        bool still = Program.IsAnimWebp(f);
+                        if (what == "share_tomato") { if (still) RunJs("kk.toast('动图只取第一帧做成了混淆图', 'ok')"); ShareFile(c, System.IO.Path.GetFileName(c)); }
+                        else RunJs("kk.toast(" + Program.ToJson(SaveToGallery(c, System.IO.Path.GetFileName(c)).Replace("已保存", "混淆图已保存") + (still ? "（动图只取第一帧）" : "")) + ", 'ok')");
                     }
                     else if (what == "save") RunJs("kk.toast(" + Program.ToJson(SaveToGallery(f, name)) + ", 'ok')");
                     else
@@ -217,7 +251,8 @@ namespace KokomiViewer
                         RunJs("kk.addImage(" + Program.ToJson(img.Json) + ")");
                     }
                 }
-                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson("操作失败：" + ex.Message) + ", 'err')"); }
+                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("操作失败", ex)) + ", 'err')"); }
+                finally { DropWork(workDir, new[] { f }); }
             });
         }
 
@@ -259,6 +294,8 @@ namespace KokomiViewer
         /// <summary>只清理本 App 自己缓存目录里的工作文件（上次打开的图片副本、解混淆结果）。</summary>
         private void CleanCache()
         {
+            if (_cacheCleaned) return;   // 程序刚启动时清一次；界面重开时不清（前面分享进来的图、正在交给 QQ 的图还要用）
+            _cacheCleaned = true;
             foreach (string sub in new[] { "in", "work" })
             {
                 try
@@ -327,7 +364,7 @@ namespace KokomiViewer
                 }
                 StartActivityForResult(i, ReqPick);
             }
-            catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson("打不开选择图片的窗口：" + ex.Message) + ", 'err')"); }
+            catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("打不开选择图片的窗口", ex)) + ", 'err')"); }
         }
 
         /// <summary>
@@ -351,7 +388,7 @@ namespace KokomiViewer
                 _trashIds = ids;
                 StartIntentSenderForResult(pi.IntentSender, ReqTrash, null, 0, 0, 0);
             }
-            catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson("删除失败：" + ex.Message) + ", 'err')"); }
+            catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("删除失败", ex)) + ", 'err')"); }
         }
 
         protected override void OnActivityResult(int requestCode, Result resultCode, Intent data)
@@ -402,7 +439,7 @@ namespace KokomiViewer
                     }
                     catch (Exception ex)
                     {
-                        RunJs("kk.toast(" + Program.ToJson("「" + name + "」读取失败：" + ex.Message) + ", 'err')");
+                        RunJs("kk.toast(" + Program.ToJson(Program.ErrText("「" + name + "」读取失败", ex)) + ", 'err')");
                     }
                 }
                 RunJs("kk.busy(0)");
@@ -422,14 +459,37 @@ namespace KokomiViewer
 
         internal static string SniffMime(string file)
         {
-            var head = new byte[16];
-            using (var fs = File.OpenRead(file)) fs.Read(head, 0, head.Length);
+            using (var fs = File.OpenRead(file)) return SniffMime(fs);
+        }
+
+        internal static string SniffMime(System.IO.Stream s)
+        {
+            var head = new byte[64];
+            int n = 0, k;
+            while (n < head.Length && (k = s.Read(head, n, head.Length - n)) > 0) n += k;
             if (head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47) return "image/png";
             if (head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50) return "image/webp";
             if (head[0] == 0xFF && head[1] == 0xD8) return "image/jpeg";
             if (head[0] == 'G' && head[1] == 'I' && head[2] == 'F') return "image/gif";
             if (head[0] == 'B' && head[1] == 'M') return "image/bmp";
-            return "application/octet-stream";
+            return FtypMime(head, n) ?? "application/octet-stream";
+        }
+
+        /// <summary>HEIC / AVIF：开头是一个 ftyp 盒子，里面列着主标记和几个兼容标记。有些 AVIF 的主标记写的是 mif1（和 HEIC 一样），所以列出来的都要看，先认 AVIF。</summary>
+        private static string FtypMime(byte[] h, int n)
+        {
+            if (n < 12 || h[4] != 'f' || h[5] != 't' || h[6] != 'y' || h[7] != 'p') return null;
+            long size = ((long)h[0] << 24) | ((long)h[1] << 16) | ((long)h[2] << 8) | h[3];
+            int end = size < 12 || size > n ? n : (int)size;
+            bool heic = false;
+            for (int i = 8; i + 4 <= end; i += 4)
+            {
+                if (i == 12) continue;   // 第 12~15 字节是版本号，不是标记
+                string b = System.Text.Encoding.ASCII.GetString(h, i, 4);
+                if (b == "avif" || b == "avis") return "image/avif";
+                if (b == "heic" || b == "heix" || b == "heim" || b == "heis" || b == "hevc" || b == "hevx" || b == "mif1" || b == "msf1") heic = true;
+            }
+            return heic ? "image/heic" : null;
         }
 
         internal static string ExtForMime(string mime)
@@ -441,6 +501,8 @@ namespace KokomiViewer
                 case "image/jpeg": return ".jpg";
                 case "image/gif": return ".gif";
                 case "image/bmp": return ".bmp";
+                case "image/heic": return ".heic";
+                case "image/avif": return ".avif";
                 default: return ".img";
             }
         }
@@ -458,6 +520,7 @@ namespace KokomiViewer
         {
             if (Build.VERSION.SdkInt < BuildVersionCodes.Q) throw new InvalidOperationException("需要安卓 10 或更新的系统");
             string mime = SniffMime(file);
+            if (!mime.StartsWith("image/", StringComparison.Ordinal)) throw new IOException("手机相册不收这种格式的图");
             var values = new ContentValues();
             values.Put(MediaStore.IMediaColumns.DisplayName, FixName(name, mime));
             values.Put(MediaStore.IMediaColumns.MimeType, mime);
@@ -479,8 +542,7 @@ namespace KokomiViewer
             string shareDir = System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "share");
             Directory.CreateDirectory(shareDir);
             string fixedName = FixName(name, mime);
-            string target = System.IO.Path.Combine(shareDir, fixedName);
-            if (!string.Equals(System.IO.Path.GetFullPath(file), System.IO.Path.GetFullPath(target), StringComparison.Ordinal)) File.Copy(file, target, true);
+            CopyToShare(file, System.IO.Path.Combine(shareDir, fixedName));
             var uri = new Android.Net.Uri.Builder().Scheme("content").Authority(ShareFileProvider.Authority).AppendPath(fixedName).Build();
             RunOnUiThread(() =>
             {
@@ -505,8 +567,7 @@ namespace KokomiViewer
             string shareDir = System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "share");
             Directory.CreateDirectory(shareDir);
             string fixedName = FixName(name, mime);
-            string target = System.IO.Path.Combine(shareDir, fixedName);
-            if (!string.Equals(System.IO.Path.GetFullPath(file), System.IO.Path.GetFullPath(target), StringComparison.Ordinal)) File.Copy(file, target, true);
+            CopyToShare(file, System.IO.Path.Combine(shareDir, fixedName));
             var uri = new Android.Net.Uri.Builder().Scheme("content").Authority(ShareFileProvider.Authority).AppendPath(fixedName).Build();
             RunOnUiThread(() =>
             {
@@ -521,7 +582,7 @@ namespace KokomiViewer
                     StartActivity(launch);
                     RunJs("kk.toast('图片已复制。在 Takoma 里点「图&参考」→「粘贴图片」，长按输入框选「粘贴」', 'ok')");
                 }
-                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson("打开 Takoma 失败：" + ex.Message) + ", 'err')"); }
+                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("打开 Takoma 失败", ex)) + ", 'err')"); }
             });
         }
 
@@ -539,7 +600,7 @@ namespace KokomiViewer
                 string fixedName = FixName(kv.Value, mime);
                 string stem = System.IO.Path.GetFileNameWithoutExtension(fixedName), ext = System.IO.Path.GetExtension(fixedName);
                 for (int n = 2; !used.Add(fixedName); n++) fixedName = stem + "_" + n + ext;
-                File.Copy(kv.Key, System.IO.Path.Combine(shareDir, fixedName), true);
+                CopyToShare(kv.Key, System.IO.Path.Combine(shareDir, fixedName));
                 var uri = new Android.Net.Uri.Builder().Scheme("content").Authority(ShareFileProvider.Authority).AppendPath(fixedName).Build();
                 uris.Add(uri);
                 if (clip == null) clip = ClipData.NewRawUri(fixedName, uri); else clip.AddItem(new ClipData.Item(uri));
@@ -562,10 +623,11 @@ namespace KokomiViewer
             Task.Run(() =>
             {
                 var list = new List<KeyValuePair<string, string>>();
-                int fail = 0, saved = 0;
+                int fail = 0, saved = 0, still = 0;   // still = 做成混淆图时只取了第一帧的动图
                 var idList = (ids ?? "").Split(',').Select(x => int.TryParse(x, out int n) ? n : -1).Where(n => n >= 0).Take(100).ToList();
                 bool saving = what == "save" || what == "save_clean" || what == "save_tomato";
-                string made = System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "made");
+                string made = NewWorkDir();
+                var temps = new List<string>();   // 每张图取出来的原图，全部弄完再删（分享原图时要用到最后）
                 string doing = what == "share_tomato" || what == "save_tomato" ? "正在生成混淆图 " : what == "share_clean" || what == "save_clean" ? "正在去掉参数 " : saving ? "正在保存 " : "正在准备 ";
                 RunJs("kk.toast(" + Program.ToJson(doing + idList.Count + " 张…") + ")");
                 foreach (int id in idList)
@@ -575,39 +637,43 @@ namespace KokomiViewer
                         string name;
                         string f = GalleryFile(id, out name);
                         if (f == null) { fail++; continue; }
+                        temps.Add(f);
+                        // 每张图用自己的子文件夹：不同的图可能同名，长名字又会被截短（SafeFileName 最多留 80 个字），
+                        // 以前在名字后面加编号，编号会被当成扩展名去掉或者被截掉，后一张就盖掉前一张，发出去全是同一张图
+                        string own = System.IO.Path.Combine(made, id.ToString());
                         if (what == "save") { SaveToGallery(f, name); saved++; }
                         else if (what == "share_clean" || what == "save_clean")
                         {
                             string outName, err;
-                            string c = Program.StripMetadata(f, made, name + "_" + id, out outName, out err);
+                            string c = Program.StripMetadata(f, own, name, out outName, out err);
                             if (c == null) { fail++; continue; }
-                            outName = outName.Replace("_" + id + "_无参数", "_无参数");
                             if (what == "save_clean") { SaveToGallery(c, outName); saved++; }
                             else list.Add(new KeyValuePair<string, string>(c, outName));
                         }
                         else if (what == "share_tomato" || what == "save_tomato")
                         {
-                            // 每张单独一个名字（不同的图可能同名）：先拷成带编号的名字再生成，最后把编号去掉
                             string err;
-                            string c = Program.MakeScrambledFile(f, System.IO.Path.GetFileNameWithoutExtension(name) + "__" + id + System.IO.Path.GetExtension(name), made, out err);
+                            string c = Program.MakeScrambledFile(f, name, own, out err);
                             if (c == null) { fail++; continue; }
-                            string outName = System.IO.Path.GetFileName(c).Replace("__" + id + "_混淆", "_混淆");
+                            if (Program.IsAnimWebp(f)) still++;
+                            string outName = System.IO.Path.GetFileName(c);
                             if (what == "save_tomato") { SaveToGallery(c, outName); saved++; }
                             else list.Add(new KeyValuePair<string, string>(c, outName));
                         }
-                        else
-                        {
-                            // 每张单独一份（GalleryFile 对同一张图用同一个缓存文件名）
-                            string copy = f + "_" + id + ".m";
-                            File.Copy(f, copy, true);
-                            list.Add(new KeyValuePair<string, string>(copy, name));
-                        }
+                        else list.Add(new KeyValuePair<string, string>(f, name));
                     }
-                    catch { fail++; }
+                    catch (Exception ex) { fail++; Program.ErrText("批量处理第 " + (fail + saved + list.Count) + " 张", ex); }   // 只为记进日志
                 }
-                if (saving) RunJs("kk.toast(" + Program.ToJson("已保存 " + saved + " 张" + (what == "save_tomato" ? "混淆图" : what == "save_clean" ? "去掉参数的图" : "") + "到相册「扣扣米」" + (fail > 0 ? "，" + fail + " 张失败" : "")) + ", '" + (fail > 0 ? "err" : "ok") + "')");
-                else if (list.Count > 0) { ShareFiles(list); if (fail > 0) RunJs("kk.toast(" + Program.ToJson(fail + " 张没处理成，只分享其余 " + list.Count + " 张") + ", 'err')"); }
+                if (saving) RunJs("kk.toast(" + Program.ToJson("已保存 " + saved + " 张" + (what == "save_tomato" ? "混淆图" : what == "save_clean" ? "去掉参数的图" : "") + "到相册「扣扣米」" + (still > 0 ? "，其中 " + still + " 张动图只取第一帧" : "") + (fail > 0 ? "，" + fail + " 张失败" : "")) + ", '" + (fail > 0 ? "err" : "ok") + "')");
+                else if (list.Count > 0)
+                {
+                    try { ShareFiles(list); }
+                    catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("分享失败", ex)) + ", 'err')"); DropWork(made, temps); return; }
+                    if (fail > 0) RunJs("kk.toast(" + Program.ToJson(fail + " 张没处理成，只分享其余 " + list.Count + " 张") + ", 'err')");
+                    else if (still > 0) RunJs("kk.toast(" + Program.ToJson(still + " 张动图只取第一帧做成了混淆图") + ", 'ok')");
+                }
                 else RunJs("kk.toast('取不到这些图', 'err')");
+                DropWork(made, temps);
             });
         }
 
@@ -633,7 +699,7 @@ namespace KokomiViewer
                     it.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.NewTask);
                     StartActivity(it);
                 }
-                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson("打不开系统的安装程序：" + ex.Message) + ", 'err')"); }
+                catch (Exception ex) { RunJs("kk.toast(" + Program.ToJson(Program.ErrText("打不开系统的安装程序", ex)) + ", 'err')"); }
             });
         }
 
@@ -713,7 +779,7 @@ namespace KokomiViewer
                             json = Program.GalleryApi(p, body);
                         }
                     }
-                    catch (Exception ex) { json = Program.ToJson(new Dictionary<string, object> { { "error", ex.Message } }); }
+                    catch (Exception ex) { json = Program.ToJson(new Dictionary<string, object> { { "error", Program.ErrText("没成功", ex) } }); }
                     _a.RunJs("kk.resolveText(" + reqId + "," + Program.ToJson(json) + ")");
                 });
             }
@@ -769,7 +835,7 @@ namespace KokomiViewer
                 {
                     object result;
                     try { result = _a.DoCall(method, id); }
-                    catch (Exception ex) { result = new Dictionary<string, object> { { "error", ex.Message } }; }
+                    catch (Exception ex) { result = new Dictionary<string, object> { { "error", Program.ErrText("没成功", ex) } }; }
                     _a.RunJs("kk.resolve(" + reqId + "," + Program.ToJson(result) + ")");
                 });
             }
@@ -779,6 +845,13 @@ namespace KokomiViewer
         {
             var img = Program.GetImage(id);
             if (img == null) return new Dictionary<string, object> { { "error", "找不到这张图" } };
+            string work = NewWorkDir();
+            try { return DoCallIn(method, id, img, work); }
+            finally { DropWork(work, new string[0]); }
+        }
+
+        private object DoCallIn(string method, int id, InspectedImage img, string workDir)
+        {
             switch (method)
             {
                 case "save":
@@ -792,7 +865,7 @@ namespace KokomiViewer
                 case "shareClean":
                     {
                         string outName, err;
-                        string c = Program.StripMetadata(img.ShownFile, System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "made"), img.Name, out outName, out err);
+                        string c = Program.StripMetadata(img.ShownFile, workDir, img.Name, out outName, out err);
                         if (c == null) return new Dictionary<string, object> { { "error", err } };
                         ShareFile(c, outName);
                         return new Dictionary<string, object> { { "ok", true } };
@@ -800,7 +873,7 @@ namespace KokomiViewer
                 case "saveClean":   // 去掉参数后存到相册
                     {
                         string outName, err;
-                        string c = Program.StripMetadata(img.ShownFile, System.IO.Path.Combine(CacheDir.AbsolutePath, "work", "made"), img.Name, out outName, out err);
+                        string c = Program.StripMetadata(img.ShownFile, workDir, img.Name, out outName, out err);
                         if (c == null) return new Dictionary<string, object> { { "error", err } };
                         return new Dictionary<string, object> { { "ok", true }, { "msg", SaveToGallery(c, outName).Replace("已保存", "去掉参数的图已保存") } };
                     }
@@ -808,10 +881,11 @@ namespace KokomiViewer
                 case "saveScrambled":
                     {
                         string msg;
-                        string f = Program.MakeScrambled(id, out msg);
+                        string f = Program.MakeScrambled(id, workDir, out msg);
                         if (f == null) return new Dictionary<string, object> { { "error", msg } };
-                        if (method == "shareScrambled") { ShareFile(f, System.IO.Path.GetFileName(f)); return new Dictionary<string, object> { { "ok", true } }; }
-                        return new Dictionary<string, object> { { "ok", true }, { "msg", SaveToGallery(f, System.IO.Path.GetFileName(f)) } };
+                        bool still = Program.IsAnimWebp(img.ShownFile);
+                        if (method == "shareScrambled") { ShareFile(f, System.IO.Path.GetFileName(f)); return new Dictionary<string, object> { { "ok", true }, { "msg", still ? "动图只取第一帧做成了混淆图" : "" } }; }
+                        return new Dictionary<string, object> { { "ok", true }, { "msg", SaveToGallery(f, System.IO.Path.GetFileName(f)) + (still ? "（动图只取第一帧）" : "") } };
                     }
                 case "toggleUntomato":
                     {
@@ -830,6 +904,13 @@ namespace KokomiViewer
         {
             private readonly MainActivity _a;
             public LocalClient(MainActivity a) { _a = a; }
+
+            public override void OnPageStarted(WebView view, string url, Bitmap favicon)
+            {
+                base.OnPageStarted(view, url, favicon);
+                var u = Android.Net.Uri.Parse(url ?? "");
+                if (u.Host == Host) _a.PageStarted((u.Path ?? "").TrimStart('/'));
+            }
 
             // 网页的渲染进程崩了（比如全屏看超大原图时内存不够）：默认整个 App 跟着退出；这里改成重新打开这一页
             public override bool OnRenderProcessGone(WebView view, RenderProcessGoneDetail detail)
@@ -851,6 +932,37 @@ namespace KokomiViewer
             {
                 var u = request.Url;
                 if (u == null || u.Host != Host) return base.ShouldInterceptRequest(view, request);
+                return Answer(u, false);
+            }
+
+            /// <summary>打开网页之前，先由一个线程把「回答网页要的文件」这条路走一遍。
+            /// .NET 安卓运行环境（Mono，ARM64）有个毛病：临时编译的代码头一次被用到时要改写跳转地址，这时别的线程正好也在用，
+            /// 会拿到半新半旧的地址，整个 App 直接退出（dotnet/runtime 的 136582 号问题，10.0.15 还没修）。
+            /// 网页一打开就有五六条线程同时来要小图，正好撞上，实测打开一百来次闪退一次。先走一遍，地址就都定好了，之后不再改写。
+            /// 另外 csproj 里关了 AndroidEnableProfiledAot（全部代码提前编译），临时编译的本来就少了很多。这两处不要去掉。</summary>
+            internal void WarmUp()
+            {
+                try
+                {
+                    foreach (string q in new[] { "/api/thumb?id=-1", "/api/img?id=-1&raw=1", "/img/-1", "/favicon.ico" })
+                        Answer(Android.Net.Uri.Parse("https://" + Host + q), true)?.Dispose();
+                    using (var resp = Reply("image/png", new MemoryStream(new byte[16]), "no-store"))
+                    using (var st = resp.Data) { var buf = new byte[8]; while (st != null && st.Read(buf, 0, buf.Length) > 0) { } }
+                    SniffMime(new MemoryStream(System.Text.Encoding.ASCII.GetBytes("\0\0\0\u0010ftypmif1\0\0\0\0")));
+                    Program.HeicWarmUp();
+                }
+                catch (Exception ex) { Android.Util.Log.Warn("Kokomi", "先走一遍网页请求：" + ex.Message); }
+            }
+
+            private static WebResourceResponse Reply(string mime, Stream st, string cache)
+            {
+                var resp = new WebResourceResponse(mime, null, st);
+                resp.ResponseHeaders = new Dictionary<string, string> { { "Cache-Control", cache } };
+                return resp;
+            }
+
+            private WebResourceResponse Answer(Android.Net.Uri u, bool warm)   // warm = 只是先走一遍（在主线程上，不能去连电脑）
+            {
                 string path = u.Path ?? "/";
                 try
                 {
@@ -862,9 +974,9 @@ namespace KokomiViewer
                             var img = Program.GetImage(id);
                             if (img != null && File.Exists(img.ShownFile))
                             {
-                                var resp = new WebResourceResponse(SniffMime(img.ShownFile), null, File.OpenRead(img.ShownFile));
-                                resp.ResponseHeaders = new Dictionary<string, string> { { "Cache-Control", "no-store" } };
-                                return resp;
+                                string kind = SniffMime(img.ShownFile);
+                                Stream jpg = kind == "image/heic" ? Program.HeicToJpeg(() => ImageDecoder.CreateSource(new Java.IO.File(img.ShownFile))) : null;   // 网页组件不会解 HEIC
+                                return jpg != null ? Reply("image/jpeg", jpg, "no-store") : Reply(kind, File.OpenRead(img.ShownFile), "no-store");
                             }
                         }
                         return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, new MemoryStream(new byte[0]));
@@ -879,15 +991,11 @@ namespace KokomiViewer
                         if (int.TryParse(u.GetQueryParameter("id") ?? "", out id))
                         {
                             string mime, fname;
-                            var pc = Program.CurrentPc();
+                            var pc = warm ? null : Program.CurrentPc();
                             Stream st = pc != null ? Program.PcStream(pc, path + "?" + u.EncodedQuery, out mime, out fname)
-                                : path == "/api/thumb" ? Program.GalleryThumb(id, out mime) : Program.GalleryImage(id, out mime, u.GetQueryParameter("raw") == "1");
+                                : path == "/api/thumb" ? Program.GalleryThumb(id, out mime) : Program.GalleryImageForWeb(id, out mime, u.GetQueryParameter("raw") == "1");
                             if (st != null)
-                            {
-                                var resp = new WebResourceResponse(mime, null, st);
-                                resp.ResponseHeaders = new Dictionary<string, string> { { "Cache-Control", path == "/api/thumb" ? "max-age=86400" : "no-store" } };
-                                return resp;
-                            }
+                                return Reply(mime, st, path == "/api/thumb" ? "max-age=86400" : "no-store");
                         }
                         return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, new MemoryStream(new byte[0]));
                     }
@@ -912,7 +1020,7 @@ namespace KokomiViewer
         private string Resolve(Android.Net.Uri uri)
         {
             string name = uri?.LastPathSegment;
-            if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\\') || name.Contains("..")) return null;
+            if (string.IsNullOrEmpty(name) || name.Contains('/') || name.Contains('\\') || name == ".." || name == ".") return null;   // 没有斜杠就跳不出这个文件夹；名字中间连着两个点（「silver hair....png」）是正常的
             // 新版安装包（AppUpdate.cs 下载到 cache/update）；其它是要分享的图片
             string dir = name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) ? System.IO.Path.Combine(Context.CacheDir.AbsolutePath, "update")
                 : System.IO.Path.Combine(Context.CacheDir.AbsolutePath, "work", "share");
