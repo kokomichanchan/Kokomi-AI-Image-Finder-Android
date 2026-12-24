@@ -2,7 +2,7 @@ param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug', [switch
 # Build the Android app (KokomiViewer). Needs: .NET 10 SDK with the android workload, JDK 17, Android SDK.
 # -Tools: a folder with dotnet\ (portable .NET SDK), jdk\ and sdk\ (Android SDK) inside.
 # The Android resource compiler (aapt2) cannot handle non-ASCII paths, so the build goes through an ASCII
-# directory junction (<Tools>\src\...) that points at this checkout. Nothing is moved or copied.
+# directory junction (<Tools>\src\...) that points at this checkout (every checkout has its own). Nothing is moved or copied.
 # Works in both layouts:
 #   - inside the Windows project (android\KokomiViewer, shared code in ..\..\src, ..\..\web, ..\..\assets)
 #   - the standalone Android repository (KokomiViewer, shared code in shared\src, shared\web, shared\assets)
@@ -23,12 +23,27 @@ if (Test-Path -LiteralPath (Join-Path $here '..\src\Models.cs')) {
 } else {
   $root = $here; $rel = 'KokomiViewer'; $linkName = 'kokomi-android'
 }
+# Where an existing junction points ('' = it is not a junction).
+function Get-JunctionTarget([string]$Path) {
+  $t = [string](@((Get-Item -LiteralPath $Path -Force).Target)[0])
+  return ($t -replace '^\\\\\?\\', '').TrimEnd('\')
+}
 $link = "$Tools\src\$linkName"
+# The junction may already be there for another checkout (this one is a copy of the project): building through it would compile
+# the other checkout and write into its bin / obj. Use a junction of our own then, named after this path.
+# Junctions that already exist are never changed or removed.
+if ((Test-Path -LiteralPath $link) -and ((Get-JunctionTarget $link) -ne $root.TrimEnd('\'))) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root.TrimEnd('\').ToLowerInvariant()))).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+  $link = "$Tools\src\$linkName-$hash"
+}
 if (-not (Test-Path -LiteralPath $link)) {
   New-Item -ItemType Directory -Force -Path "$Tools\src" | Out-Null
   cmd /c mklink /J "$link" "$root" | Out-Null
   if (-not (Test-Path -LiteralPath $link)) { throw "could not create junction $link" }
 }
+if ((Get-JunctionTarget $link) -ne $root.TrimEnd('\')) { throw "junction $link points at another folder, not at $root" }
+"Building: $root (through $link)"
 $proj = "$link\$rel\KokomiViewer.csproj"
 $appId = 'com.kokomichan.imagefinder'
 if ($Test) {
