@@ -59,7 +59,7 @@ namespace TiefseeFilterApp
             {
                 if (_auHttp == null)
                 {
-                    var h = new Xamarin.Android.Net.AndroidMessageHandler { UseCookies = false, AllowAutoRedirect = true, ConnectTimeout = TimeSpan.FromSeconds(10) };
+                    var h = new Xamarin.Android.Net.AndroidMessageHandler { UseCookies = false, AllowAutoRedirect = true, ConnectTimeout = TimeSpan.FromSeconds(10), ReadTimeout = TimeSpan.FromSeconds(NetStallSeconds) };
                     var c = new HttpClient(h) { Timeout = TimeSpan.FromMinutes(10) };
                     c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "KokomiViewer-UpdateCheck");
                     _auHttp = c;
@@ -207,12 +207,27 @@ namespace TiefseeFilterApp
             lock (_auLock)
             {
                 AuLoad();
+                AuDropOldReadyLocked(res);
                 _auInfo = res; _auError = ""; _auLastCheck = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 AuSaveLocked();
             }
             LogInfo("检查更新：最新 v" + GetStr(res, "latest", "?") + "，当前 v" + cur);
             AppUpdateNotify?.Invoke();
             return AppAboutStatus();
+        }
+
+        /// <summary>
+        /// 下载好了还没装、又查到了更新的版本：留着的那份作废，点安装时重新下载（以前页面写着新版、装上的却是留着的旧的那份）。
+        /// 只在查到的比留着的新时才作废：GitHub 连不上、Gitee 又还没同步时，查到的可能反而更旧。
+        /// </summary>
+        private static void AuDropOldReadyLocked(Dictionary<string, object> info)
+        {
+            if (_auReady == null || _auBusy == 1) return;
+            var m = Regex.Match(Path.GetFileName(_auReady), @"-v(\d+(?:\.\d+){1,2})\.apk$", RegexOptions.IgnoreCase);
+            string latest = GetStr(info, "latest", "");
+            if (!m.Success || !AppVerRe.IsMatch(latest) || AppCompareVersions(latest, m.Groups[1].Value) <= 0) return;
+            LogInfo("检查更新：留着的 v" + m.Groups[1].Value + " 不是最新的了，安装时重新下载 v" + latest);
+            _auReady = null; _auProgress = ""; _auNeedPerm = false; _auWantInstall = false;
         }
 
         private static string JS(IDictionary d, string k) { return d != null && d.Contains(k) && d[k] != null ? Convert.ToString(d[k], CultureInfo.InvariantCulture) : ""; }
@@ -238,7 +253,13 @@ namespace TiefseeFilterApp
                     }
                 }
             }
-            catch (Exception ex) { err = ex is System.OperationCanceledException ? "超时" : ex.Message; return null; }
+            catch (Exception ex)
+            {
+                LogWarn("检查更新：" + ex.Message);
+                err = ex is System.OperationCanceledException ? "超时" : ErrReason(ex);
+                if (err.Length == 0) err = "出错了";
+                return null;
+            }
             IDictionary d;
             try { d = NewJson().DeserializeObject(json) as IDictionary; } catch { d = null; }
             if (d == null || JS(d, "tag_name").Length == 0)
@@ -315,6 +336,7 @@ namespace TiefseeFilterApp
             if (_auBusy == 1) return AppAboutStatus();
             if (info == null || !AppVerRe.IsMatch(GetStr(info, "latest", "")) || AppCompareVersions(GetStr(info, "latest", ""), AppCurrentVersion()) <= 0)
                 return new Dictionary<string, object> { { "error", "没有可以安装的新版本，请先检查更新。" } };
+            lock (_auLock) AuDropOldReadyLocked(info);   // 下载期间又查到更新的版本时，下载完留下的也可能是旧的
             if (_auReady != null && File.Exists(_auReady)) { AppTryLaunchInstall(); return AppAboutStatus(); }
             string name = GetStr(info, "asset_name", "");
             var urls = new List<string>();
@@ -333,10 +355,11 @@ namespace TiefseeFilterApp
             _auProgress = "正在下载新版 v" + latest + "…"; _auError = ""; _auNeedPerm = false; _auWantInstall = true;
             Task.Run(() =>
             {
+                string fails = "";
                 try
                 {
                     Directory.CreateDirectory(AuDir);
-                    string part = Path.Combine(AuDir, name + ".part"), file = Path.Combine(AuDir, name), fails = "";
+                    string part = Path.Combine(AuDir, name + ".part"), file = Path.Combine(AuDir, name);
                     for (int i = 0; i < urls.Count; i++)
                     {
                         string where = new Uri(urls[i]).Host.ToLowerInvariant().Contains("gitee") ? "Gitee" : "GitHub";
@@ -352,7 +375,8 @@ namespace TiefseeFilterApp
                         }
                         catch (Exception ex)
                         {
-                            fails += (fails.Length > 0 ? "；" : "") + where + "：" + ex.Message;
+                            string why = ErrReason(ex);
+                            fails += (fails.Length > 0 ? "；" : "") + where + "：" + (why.Length > 0 ? why : "没下载成功");
                             LogWarn("下载新版：" + where + " 失败（" + ex.Message + "）");
                             try { File.Delete(part); } catch { }
                         }
@@ -362,7 +386,7 @@ namespace TiefseeFilterApp
                     _auReady = file; _auProgress = "下载完成";
                     LogInfo("检查更新：已下载 " + name);
                 }
-                catch (Exception ex) { _auError = "更新失败：" + ex.Message; _auProgress = ""; _auWantInstall = false; }
+                catch (Exception ex) { _auError = fails.Length > 0 ? "更新失败：" + fails : ErrText("更新失败", ex); _auProgress = ""; _auWantInstall = false; }
                 finally { Interlocked.Exchange(ref _auBusy, 0); }
                 if (_auReady != null) AppTryLaunchInstall();
                 AppUpdateNotify?.Invoke();
@@ -378,7 +402,7 @@ namespace TiefseeFilterApp
                 req.Headers.TryAddWithoutValidation("Accept", "application/octet-stream");
                 using (var resp = AuHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
                 {
-                    if (!resp.IsSuccessStatusCode) throw new IOException("HTTP " + (int)resp.StatusCode);
+                    if (!resp.IsSuccessStatusCode) throw new IOException("网站没有给安装包（HTTP " + (int)resp.StatusCode + "）");
                     var final = resp.RequestMessage?.RequestUri;
                     if (final != null && (final.Scheme != "https" || !AppUpdateHostAllowed(final.Host))) throw new IOException("下载地址被转到了别的网站");
                     string ctype = resp.Content.Headers.ContentType?.MediaType ?? "";
@@ -389,8 +413,11 @@ namespace TiefseeFilterApp
                     {
                         var buf = new byte[65536];
                         int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        while (true)
                         {
+                            try { n = rs.Read(buf, 0, buf.Length); }
+                            catch (Exception ex) { LogWarn("下载新版中断：" + ex.Message); throw new IOException("下载到一半断了（" + NetStallSeconds + " 秒没有收到数据，或者网络断开）"); }
+                            if (n <= 0) break;
                             fs.Write(buf, 0, n); got += n;
                             if (got > 300L * 1024 * 1024) throw new IOException("文件大得不正常");
                             if (total > 0) _auProgress = "正在从 " + where + " 下载新版 v" + latest + "… " + (got * 100 / total) + "%";
@@ -413,7 +440,7 @@ namespace TiefseeFilterApp
             var me = pm.GetPackageInfo(GalContext.PackageName, flags);
             if (AppVersionCode(ap) < AppVersionCode(me)) throw new IOException("安装包比现在装着的还旧");
             string a = AppSignerHash(ap), b = AppSignerHash(me);
-            if (a != null && b != null && a != b) throw new IOException("安装包的签名和现在装着的 App 不一样（现在装的可能是测试版），请先卸载再装新版");
+            if (a != null && b != null && a != b) throw new IOException("安装包的签名和现在装着的 App 对不上，没有安装。请到发布页看说明；先不要卸载，卸载会丢掉手机上的星标和配对过的电脑");
         }
 
         private static string AppSignerHash(PackageInfo pi)

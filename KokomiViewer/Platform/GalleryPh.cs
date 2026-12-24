@@ -29,39 +29,33 @@ namespace TiefseeFilterApp
         private static int _galPrmToken, _galPrmDone, _galPrmTotal;
         private static volatile bool _galPrmRunning;
 
+        private static bool _galPhOk;   // 设置文件读出来了；没读出来时先按默认的用、不许保存，过几秒再读
+
         private static void GalPhLoadLocked()
         {
-            if (_galPh != null) return;
-            _galPh = new GalPhSettings();
-            try
-            {
-                if (File.Exists(GalPhPath))
-                {
-                    var d = NewJson().DeserializeObject(File.ReadAllText(GalPhPath)) as Dictionary<string, object>;
-                    if (d != null)
-                    {
-                        object v;
-                        if (d.TryGetValue("filter", out v) && v is bool) _galPh.filter = (bool)v;
-                        if (d.TryGetValue("exceptions", out v) && v is System.Collections.IEnumerable && !(v is string))
-                            foreach (object o in (System.Collections.IEnumerable)v) if (o is string) _galPh.exceptions.Add((string)o);
-                    }
-                }
-            }
-            catch (Exception ex) { LogWarn("读过滤图设置：" + ex.Message); }
-            _galPhExc = new HashSet<string>(_galPh.exceptions, StringComparer.Ordinal);
-            _galPhRules = CompilePhRules(DefaultPhRules());
+            if (_galPh != null && _galPhOk) return;
+            if (_galPhRules == null) _galPhRules = CompilePhRules(DefaultPhRules());
+            System.Collections.IDictionary d;
+            _galPhOk = KeepRead(GalPhPath, "过滤图设置", out d);
+            if (!_galPhOk) { if (_galPh == null) { _galPh = new GalPhSettings(); _galPhExc = new HashSet<string>(StringComparer.Ordinal); } return; }
+            bool late = _galPh != null;
+            var s = new GalPhSettings();
+            if (d.Contains("filter") && d["filter"] is bool) s.filter = (bool)d["filter"];
+            if (d.Contains("exceptions") && d["exceptions"] is System.Collections.IEnumerable && !(d["exceptions"] is string))
+                foreach (object o in (System.Collections.IEnumerable)d["exceptions"]) if (o is string) s.exceptions.Add((string)o);
+            _galPh = s;
+            _galPhExc = new HashSet<string>(s.exceptions, StringComparer.Ordinal);
+            if (late) Interlocked.Increment(ref _galPhVer);   // 前面是按默认设置判断的：重新判断
         }
 
-        private static void GalPhSaveLocked()
+        // 存下来了才算改了；返回要告诉用户的话，null = 好了
+        private static string GalPhSaveLocked(GalPhSettings s)
         {
-            try
-            {
-                Directory.CreateDirectory(FilesRoot);
-                string tmp = GalPhPath + ".tmp";
-                File.WriteAllText(tmp, NewJson().Serialize(new Dictionary<string, object> { { "filter", _galPh.filter }, { "exceptions", _galPh.exceptions } }));
-                File.Copy(tmp, GalPhPath, true); File.Delete(tmp);
-            }
-            catch (Exception ex) { LogWarn("存过滤图设置：" + ex.Message); }
+            if (!_galPhOk) return "存过滤设置的文件现在读不出来，这次没有改动。关掉 App 再打开试试";
+            if (!KeepWrite(GalPhPath, "过滤图设置", new Dictionary<string, object> { { "filter", s.filter }, { "exceptions", s.exceptions } })) return "没能存下来，看看手机存储空间是不是满了";
+            _galPh = s;
+            _galPhExc = new HashSet<string>(s.exceptions, StringComparer.Ordinal);
+            return null;
         }
 
         private static bool GalPhFilterOn { get { lock (_galPhLock) { GalPhLoadLocked(); return _galPh.filter; } } }
@@ -95,7 +89,12 @@ namespace TiefseeFilterApp
         /// <summary>/api/ph_switch {on}：过滤总开关（看电脑的图时网页直接问电脑的同名接口）。</summary>
         private static Dictionary<string, object> GalPhSwitch(bool on)
         {
-            lock (_galPhLock) { GalPhLoadLocked(); _galPh.filter = on; GalPhSaveLocked(); }
+            lock (_galPhLock)
+            {
+                GalPhLoadLocked();
+                string err = GalPhSaveLocked(new GalPhSettings { filter = on, exceptions = _galPh.exceptions });
+                if (err != null) return new Dictionary<string, object> { { "error", err } };
+            }
             Interlocked.Increment(ref _galPhVer);
             LogInfo("过滤图：总开关" + (on ? "开" : "关"));
             return new Dictionary<string, object> { { "ok", true }, { "filter_on", on } };
@@ -110,11 +109,11 @@ namespace TiefseeFilterApp
             lock (_galPhLock)
             {
                 GalPhLoadLocked();
-                _galPh.exceptions.RemoveAll(k => k == key);
-                if (add) _galPh.exceptions.Add(key);
-                if (_galPh.exceptions.Count > 20000) _galPh.exceptions.RemoveRange(0, _galPh.exceptions.Count - 20000);
-                _galPhExc = new HashSet<string>(_galPh.exceptions, StringComparer.Ordinal);
-                GalPhSaveLocked();
+                var list = _galPh.exceptions.Where(k => k != key).ToList();
+                if (add) list.Add(key);
+                if (list.Count > 20000) list.RemoveRange(0, list.Count - 20000);
+                string err = GalPhSaveLocked(new GalPhSettings { filter = _galPh.filter, exceptions = list });
+                if (err != null) return new Dictionary<string, object> { { "error", err } };
             }
             Interlocked.Increment(ref _galPhVer);
             GalPhRuleOf(it);

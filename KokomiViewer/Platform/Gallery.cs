@@ -24,7 +24,7 @@ namespace TiefseeFilterApp
         public long Size, Mtime, Time;
         public int W, H;
         public bool Checked;
-        public string Source = "none", Model = "", Prompt = "", PosLower = "", NegLower = "", Family = "";
+        public string Source = "none", Model = "", Prompt = "", PosLower = "", NegLower = "", ModelLower = "", Family = "";
         public string RelPath = "", Bucket = "";   // 相册里的文件夹（Pictures/QQ/ 这种）和它的名字
         public char Anim;                          // 'g' GIF 动图 / 'w' WebP 动图 / '-' 不是 / '\0' 没查
         public int PhVer;                          // 过滤图判断结果按版本缓存（GalleryPh.cs）
@@ -48,6 +48,7 @@ namespace TiefseeFilterApp
         private static Dictionary<string, long> _galStars;          // 小写路径 → 打星时间（毫秒）
         private static readonly string _galRunId = Guid.NewGuid().ToString("N").Substring(0, 8);
         private static bool _galListing, _galListedOnce;
+        private static long _galPrint;   // 上次列出来的图合成的指纹（GalPrintOf），用来看相册有没有变
         private static int _galVersion, _galWatch, _galDone, _galTotal, _galReadToken;
         private static string _galError = "", _galPerm = "unknown";
         private static long _galLastList;
@@ -79,7 +80,8 @@ namespace TiefseeFilterApp
             Task.Run(() =>
             {
                 try { GalleryList(); }
-                catch (Exception ex) { lock (_galLock) _galError = "读取相册失败：" + ex.Message; LogWarn("列相册：" + ex); }
+                // 失败了不能记住这次的变更计数，不然相册下次有变化之前都不会再试，「读取相册失败」一直挂着
+                catch (Exception ex) { string why = ErrReason(ex); lock (_galLock) { _galError = "读取相册失败" + (why.Length > 0 ? "：" + why : "") + "，过几秒会自动再试"; _galGen = -1; } LogWarn("列相册：" + ex); }
                 finally { lock (_galLock) { _galListing = false; _galLastList = System.Environment.TickCount64; } }
             });
         }
@@ -95,14 +97,16 @@ namespace TiefseeFilterApp
             if (_galCache == null) GalLoadCache();
             if (_galStars == null) GalLoadStars();
             var list = new List<GalleryItem>();
+            bool listed = false;   // 系统真的给了列表（没给的时候不能当成「图都没了」）
             var cr = GalContext.ContentResolver;
             var projList = new List<string> { "_id", "_data", "_display_name", "_size", "date_modified", "datetaken", "mime_type", "width", "height" };
             if (Build.VERSION.SdkInt >= BuildVersionCodes.Q) { projList.Add("relative_path"); projList.Add("bucket_display_name"); }
             string[] proj = projList.ToArray();
-            using (ICursor c = cr.Query(MediaStore.Images.Media.ExternalContentUri, proj, null, null, "date_modified DESC"))
+            using (ICursor c = cr.Query(MediaStore.Images.Media.ExternalContentUri, proj, null, null, "date_modified DESC, _id DESC"))
             {
                 if (c != null)
                 {
+                    listed = true;
                     int iId = c.GetColumnIndex("_id"), iData = c.GetColumnIndex("_data"), iName = c.GetColumnIndex("_display_name"), iSize = c.GetColumnIndex("_size"),
                         iMod = c.GetColumnIndex("date_modified"), iTaken = c.GetColumnIndex("datetaken"), iMime = c.GetColumnIndex("mime_type"), iW = c.GetColumnIndex("width"), iH = c.GetColumnIndex("height"),
                         iRel = c.GetColumnIndex("relative_path"), iBucket = c.GetColumnIndex("bucket_display_name");
@@ -138,11 +142,14 @@ namespace TiefseeFilterApp
                     }
                 }
             }
-            list.Sort((a, b) => b.Time.CompareTo(a.Time));
+            // 时间一样的（连着存的一批）按编号排：不然每次列出来先后都可能不同，网页会以为列表变了
+            list.Sort((a, b) => { int d = b.Time.CompareTo(a.Time); return d != 0 ? d : b.Id.CompareTo(a.Id); });
+            long print = GalPrintOf(list);
             bool changed;
             lock (_galLock)
             {
-                changed = !_galListedOnce || list.Count != _gal.Count || (list.Count > 0 && _gal.Count > 0 && list[0].Id != _gal[0].Id);
+                changed = !_galListedOnce || print != _galPrint;   // 以前只看张数和第一张是谁：删一张又放进一张旧的就看不出来
+                _galPrint = print;
                 bool first = !_galListedOnce;
                 _gal = list;
                 _galById = list.ToDictionary(x => x.Id);
@@ -151,10 +158,33 @@ namespace TiefseeFilterApp
                 if (first) _galVersion++; else if (changed) _galWatch++;
             }
             LogInfo("相册：" + list.Count + " 张图");
-            if (changed) { try { GalNotify?.Invoke(); } catch { } }   // 第一次列好 / 张数变了：网页马上去取，不用等下一轮
+            if (changed) { try { GalNotify?.Invoke(); } catch { } }   // 第一次列好 / 相册变了：网页马上去取，不用等下一轮
             GalStartReading();
             GalStartSimIndex();   // 参数读完以后接着在后台算相似图指纹（GallerySim.cs）
             GalStartPrmIndex();   // 和过滤图规则要用的尺寸 / 种子 / 软件（GalleryPh.cs）
+            if (listed && changed && list.Count > 0) GalTomatoClean(list);   // 删掉已经没用的还原图（AppShare.cs）
+        }
+
+        /// <summary>整个相册合成一个数：哪张图多了、少了、改了（编号 / 时间 / 大小）都会变，和先后顺序无关。几万张也不到 1 毫秒。</summary>
+        private static long GalPrintOf(List<GalleryItem> list)
+        {
+            unchecked
+            {
+                ulong sum = (ulong)list.Count;
+                foreach (var it in list)
+                {
+                    ulong h = 0;
+                    foreach (long v in new[] { it.MediaId, it.Mtime, it.Size, it.Time })
+                    {
+                        h = (h ^ (ulong)v) + 0x9E3779B97F4A7C15UL;
+                        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
+                        h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
+                        h ^= h >> 31;
+                    }
+                    sum += h;
+                }
+                return (long)sum;
+            }
         }
 
         private static readonly Dictionary<string, char> _galAnimCache = new Dictionary<string, char>(StringComparer.Ordinal);
@@ -202,14 +232,6 @@ namespace TiefseeFilterApp
                 if (s.ReadByte() < 0 || !SkipSubBlocks(s)) return false;
             }
         }
-        /// <summary>WebP 的 VP8X 块里有没有动画标记。</summary>
-        private static bool WebpAnimated(Stream s)
-        {
-            var h = new byte[21];
-            if (s.Read(h, 0, 21) != 21) return false;
-            return h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F' && h[8] == 'W' && h[9] == 'E' && h[12] == 'V' && h[13] == 'P' && h[14] == '8' && h[15] == 'X' && (h[20] & 0x02) != 0;
-        }
-
         private static string GalKey(GalleryItem it) { return (it.Path.Length > 0 ? it.Path : "id:" + it.MediaId) + "|" + it.Size + "|" + it.Mtime; }
 
         private static void GalApply(GalleryItem it, string src, string model, string prompt)
@@ -217,13 +239,14 @@ namespace TiefseeFilterApp
             it.Checked = true;
             it.Source = string.IsNullOrEmpty(src) ? "none" : src;
             it.Model = model ?? ""; it.Prompt = prompt ?? "";
+            it.ModelLower = it.Model.ToLowerInvariant();
             string pos = PositivePart(it.Prompt);
             it.PosLower = pos.ToLowerInvariant();
             it.NegLower = it.Prompt.Length > pos.Length ? it.Prompt.Substring(pos.Length).ToLowerInvariant() : "";
             it.Family = "";
             if (it.Source != "none")
             {
-                try { it.Family = ModelFamilyOf(new ImageRecord { id = it.Id, path = it.Path, name = it.Name, source = it.Source, model = it.Model, prompt = it.Prompt, model_lower = it.Model.ToLowerInvariant() }) ?? ""; } catch { }
+                try { it.Family = ModelFamilyOf(new ImageRecord { id = it.Id, path = it.Path, name = it.Name, source = it.Source, model = it.Model, prompt = it.Prompt, model_lower = it.ModelLower }) ?? ""; } catch { }
             }
         }
 
@@ -387,31 +410,14 @@ namespace TiefseeFilterApp
             catch (Exception ex) { LogWarn("写相册缓存：" + ex.Message); }
         }
 
+        // 读不出来时 _galStars 保持 null（不能当成一个星标都没有），下次用到再读；这期间打星标会提示失败
         private static void GalLoadStars()
         {
+            IDictionary o;
+            if (!KeepRead(GalStarsPath, "星标", out o)) return;
             var d = new Dictionary<string, long>(StringComparer.Ordinal);
-            try
-            {
-                if (File.Exists(GalStarsPath))
-                {
-                    var o = NewJson().DeserializeObject(File.ReadAllText(GalStarsPath, Encoding.UTF8)) as IDictionary;
-                    if (o != null) foreach (DictionaryEntry e in o) { long v; if (long.TryParse(Convert.ToString(e.Value, CultureInfo.InvariantCulture), out v)) d[Convert.ToString(e.Key)] = v; }
-                }
-            }
-            catch (Exception ex) { LogWarn("读星标：" + ex.Message); }
+            foreach (DictionaryEntry e in o) { long v; if (long.TryParse(Convert.ToString(e.Value, CultureInfo.InvariantCulture), out v)) d[Convert.ToString(e.Key)] = v; }
             _galStars = d;
-        }
-
-        private static void GalSaveStarsLocked()
-        {
-            try
-            {
-                Directory.CreateDirectory(FilesRoot);
-                string tmp = GalStarsPath + ".tmp";
-                File.WriteAllText(tmp, NewJson().Serialize(_galStars), new UTF8Encoding(false));
-                File.Move(tmp, GalStarsPath, true);
-            }
-            catch (Exception ex) { LogWarn("保存星标：" + ex.Message); }
         }
 
         private static string StarKey(GalleryItem it) { return (it.Path.Length > 0 ? it.Path : "id:" + it.MediaId).ToLowerInvariant(); }
@@ -602,10 +608,11 @@ namespace TiefseeFilterApp
                         else if (x.Family != family) return false;
                     }
                     if (folder.Length > 0 && x.RelPath != folder) return false;
-                    if (terms.Count > 0 && (scope == "neg" ? x.NegLower.Length == 0 : x.PosLower.Length == 0 && (scope != "all" || x.NegLower.Length == 0))) return false;   // 搜东西时不列没有提示词的图
+                    bool byModel = scope != "neg" && x.ModelLower.Length > 0;   // 模型名也算（同电脑版）；只搜负向时不算
+                    if (terms.Count > 0 && !byModel && (scope == "neg" ? x.NegLower.Length == 0 : x.PosLower.Length == 0 && (scope != "all" || x.NegLower.Length == 0))) return false;   // 搜东西时不列没有提示词、也没有模型名的图
                     foreach (var t in terms)
                     {
-                        bool hit = (scope != "neg" && TermInText(x.PosLower, t, 0, x.PosLower.Length)) || ((scope == "neg" || scope == "all") && TermInText(x.NegLower, t, 0, x.NegLower.Length));
+                        bool hit = (byModel && TermInModel(x.ModelLower, t)) || (scope != "neg" && TermInText(x.PosLower, t, 0, x.PosLower.Length)) || ((scope == "neg" || scope == "all") && TermInText(x.NegLower, t, 0, x.NegLower.Length));
                         if (hit == t.Not) return false;
                     }
                     return true;
@@ -683,6 +690,7 @@ namespace TiefseeFilterApp
                 var set = new HashSet<int>(ids);
                 _gal.RemoveAll(x => set.Contains(x.Id));
                 foreach (int id in set) _galById.Remove(id);
+                _galPrint = GalPrintOf(_gal);   // 自己删的网页已经知道了，等会儿重新列出来不算「又变了」
                 _galTotal = _gal.Count; _galDone = Math.Min(_galDone, _galTotal);
             }
         }
@@ -747,14 +755,17 @@ namespace TiefseeFilterApp
             lock (_galLock)
             {
                 if (_galStars == null) GalLoadStars();
+                if (_galStars == null) return new Dictionary<string, object> { { "error", "存星标的文件现在读不出来，这次没有改动。关掉 App 再打开试试" } };
+                var next = new Dictionary<string, long>(_galStars, StringComparer.Ordinal);   // 存下来了才换上：没存成时界面上不能显示成已经改了
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 foreach (int id in GetIntSet(b, "ids"))
                 {
                     GalleryItem it; if (!_galById.TryGetValue(id, out it)) continue;
-                    if (on) _galStars[StarKey(it)] = now; else _galStars.Remove(StarKey(it));
+                    if (on) next[StarKey(it)] = now; else next.Remove(StarKey(it));
                     n++;
                 }
-                GalSaveStarsLocked();
+                if (!KeepWrite(GalStarsPath, "星标", next)) return new Dictionary<string, object> { { "error", "星标没能存下来，看看手机存储空间是不是满了" } };
+                _galStars = next;
             }
             return new Dictionary<string, object> { { "ok", true }, { "count", n } };
         }
@@ -805,7 +816,25 @@ namespace TiefseeFilterApp
             return GalContext.ContentResolver.OpenInputStream(ContentUris.WithAppendedId(MediaStore.Images.Media.ExternalContentUri, it.MediaId));
         }
 
-        /// <summary>分享相册里的一张图：拷到缓存的分享文件夹（文件名按真实格式改正）再交给别的 App。</summary>
+        /// <summary>给网页看的大图：HEIC 先转成 JPEG（网页组件不会解，以前有缩略图却点不开），其它和 GalleryImage 一样。分享、保存要发原文件，不能走这里。</summary>
+        internal static Stream GalleryImageForWeb(int id, out string mime, bool raw)
+        {
+            var st = GalleryImage(id, out mime, raw);
+            if (st == null) return null;
+            bool heic = mime == "image/heic" || mime == "image/heif";
+            if (st.CanSeek) { heic = KokomiViewer.MainActivity.SniffMime(st) == "image/heic"; st.Position = 0; }   // 能看文件头就按文件头，不看相册记的类型
+            var it = heic ? GalGet(id) : null;
+            if (it == null) return st;
+            var jpg = HeicToJpeg(() => ImageDecoder.CreateSource(GalContext.ContentResolver, ContentUris.WithAppendedId(MediaStore.Images.Media.ExternalContentUri, it.MediaId)));
+            if (jpg == null) return st;   // 转不了就照旧给原文件
+            st.Dispose();
+            mime = "image/jpeg";
+            return jpg;
+        }
+
+        private static int _galShareSeq;
+
+        /// <summary>分享相册里的一张图：拷到缓存的分享文件夹（文件名按真实格式改正）再交给别的 App。每次都是单独一个临时文件，用完由调用的人删掉。</summary>
         internal static string GalleryFileForShare(int id, string cacheRoot, out string name, bool raw = false)
         {
             name = "";
@@ -815,9 +844,10 @@ namespace TiefseeFilterApp
             if (!raw && GalTomatoOf(it) != null) name = System.IO.Path.GetFileNameWithoutExtension(it.Name) + "_已还原.png";
             string dir = System.IO.Path.Combine(cacheRoot, "work", "gshare");
             Directory.CreateDirectory(dir);
-            string tmp = System.IO.Path.Combine(dir, "g_" + it.Id + (raw ? "_raw" : "") + ".bin");
+            string tmp = System.IO.Path.Combine(dir, "g_" + it.Id + "_" + Interlocked.Increment(ref _galShareSeq) + ".bin");   // 同一张图连着点几次时各用各的文件，不会互相抢
             string m;
-            using (var s = GalleryImage(id, out m, raw)) using (var d = File.Create(tmp)) s.CopyTo(d);
+            try { using (var s = GalleryImage(id, out m, raw)) using (var d = File.Create(tmp)) s.CopyTo(d); }
+            catch { try { File.Delete(tmp); } catch { } throw; }   // 只有半张的不留着
             return tmp;
         }
     }

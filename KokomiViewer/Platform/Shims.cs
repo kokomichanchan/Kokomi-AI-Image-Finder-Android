@@ -256,6 +256,35 @@ namespace TiefseeFilterApp
         private static void LogInfo(string msg) { Android.Util.Log.Info("Kokomi", msg ?? ""); }
         private static void LogWarn(string msg) { Android.Util.Log.Warn("Kokomi", msg ?? ""); }
         private static void LogError(string context, Exception ex) { Android.Util.Log.Error("Kokomi", context + "：" + ex); }
+
+        /// <summary>出错时给用户看的一句话：what（什么没成功）+ 看得懂的原因；认不出原因就只说「请再试一次」。原文记进日志。
+        /// 系统和 .NET 的报错是英文，还带着手机内部的路径，不能直接显示。</summary>
+        internal static string ErrText(string what, Exception ex)
+        {
+            LogWarn(what + "：" + ex);
+            string why = ErrReason(ex);
+            return why.Length > 0 ? what + "：" + why : what + "，请再试一次";
+        }
+
+        /// <summary>常见错误的中文原因；认不出来的返回空。自己抛出的、电脑发来的本来就是中文，原样保留。</summary>
+        internal static string ErrReason(Exception ex)
+        {
+            while (ex is AggregateException && ex.InnerException != null) ex = ex.InnerException;
+            string m = ex.Message ?? "";
+            if (m.Length > 0 && m[0] >= 0x2E80) return m;   // 开头就是中文（只看开头：英文报错后面带的路径里也可能有中文）
+            string all = ex.ToString();
+            Func<string, bool> has = s => all.IndexOf(s, StringComparison.Ordinal) >= 0;   // 要分大小写：堆栈里的 FileAccess 也含有「eacces」
+            if (has("ENOSPC") || has("No space left") || has("IO_DiskFull")) return "手机存储空间不够了";
+            if (ex is OutOfMemoryException || ex is Java.Lang.OutOfMemoryError) return "图太大，手机内存不够";
+            if (has("IO_SharingViolation")) return "文件正在被占用，等几秒再试";
+            if (ex is UnauthorizedAccessException || ex is Java.Lang.SecurityException || has("EACCES") || has("Permission denied")) return "没有权限读写这个文件";
+            if (ex is FileNotFoundException || ex is DirectoryNotFoundException || has("FileNotFoundException") || has("ENOENT") || has("No content provider")) return "找不到这个文件，可能已经删掉或移走了";
+            if (ex is Android.Content.ActivityNotFoundException) return "手机上没有能打开它的 App";
+            if (ex is System.OperationCanceledException || ex is TimeoutException || ex is Java.Net.SocketTimeoutException) return "等太久没有回应";
+            if (ex is System.Net.Http.HttpRequestException || ex is System.Net.WebException || ex is Java.Net.SocketException || ex is Java.Net.UnknownHostException || ex is Javax.Net.Ssl.SSLException) return "网络连不上";
+            return "";
+        }
+
         private static System.Web.Script.Serialization.JavaScriptSerializer NewJson()
         {
             return new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue };

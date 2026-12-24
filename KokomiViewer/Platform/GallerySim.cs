@@ -20,7 +20,7 @@ namespace TiefseeFilterApp
     {
         private static string GalSimPath { get { return System.IO.Path.Combine(FilesRoot, "gallery_hashes.tsv"); } }
         private static readonly object _galSimLock = new object();
-        private static Dictionary<string, ulong[]> _galSimStore;    // 键 → {p, d}；null = 读不出来
+        private static Dictionary<string, ulong[]> _galSimStore;    // 键 → {p, d}；null = 读不出来（这次打开 App 不再试）
         private static readonly List<string> _galSimPending = new List<string>();
         private static int _galSimToken;
         private static volatile bool _galSimRunning;
@@ -32,15 +32,18 @@ namespace TiefseeFilterApp
             try
             {
                 if (!File.Exists(GalSimPath)) return;
+                var fails = new Dictionary<string, int>(StringComparer.Ordinal);
                 foreach (string line in File.ReadAllLines(GalSimPath))
                 {
                     var f = line.Split('\t');
                     if (f.Length < 2 || f[0].Length == 0) continue;
                     ulong p, d;
-                    if (f[1] == "x") _galSimStore[f[0]] = null;
+                    if (f[1] == "x") { int k; fails.TryGetValue(f[0], out k); fails[f[0]] = k + 1; }
                     else if (f.Length >= 3 && ulong.TryParse(f[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out p) && ulong.TryParse(f[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out d))
                         _galSimStore[f[0]] = new[] { p, d };
                 }
+                // 读不出来可能只是当时系统忙 / 图还没写完：每次打开 App 再试一次，三次都不行才不再试（以前失败一次就永远找不到这张）
+                foreach (var kv in fails) if (kv.Value >= 3 && !_galSimStore.ContainsKey(kv.Key)) _galSimStore[kv.Key] = null;
             }
             catch (Exception ex) { LogWarn("读相似图指纹：" + ex.Message); }
         }
@@ -84,7 +87,7 @@ namespace TiefseeFilterApp
         private static ulong[] GalSimHash(GalleryItem it, byte[] gray = null)
         {
             string key = GalKey(it);
-            lock (_galSimLock) { GalSimLoadLocked(); ulong[] v; if (_galSimStore.TryGetValue(key, out v)) return v; }
+            lock (_galSimLock) { GalSimLoadLocked(); ulong[] v; if (_galSimStore.TryGetValue(key, out v) && (v != null || gray == null)) return v; }
             if (gray == null) gray = GalGray32(it);
             ulong[] r = null;
             if (gray != null) { ulong p, d; HashFromGray(gray, out p, out d); r = new[] { p, d }; }

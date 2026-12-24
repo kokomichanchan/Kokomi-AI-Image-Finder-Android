@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace TiefseeFilterApp
 {
@@ -10,7 +11,7 @@ namespace TiefseeFilterApp
     internal static partial class Program
     {
         /// <summary>
-        /// 去掉生成参数：JPEG 按字节删掉 EXIF / XMP / 注释这些段（画质不变）；其它格式解码后把每个颜色的最低一位清掉（RGB 隐写）、
+        /// 去掉生成参数：JPEG 按字节删掉 EXIF / XMP / 注释这些段（画质不变）；WebP 动图按块删掉 EXIF / XMP（还是动图）；其它格式解码后把每个颜色的最低一位清掉（RGB 隐写）、
         /// 透明度 254 / 255 一律改成 255（NAI 隐写在透明通道里），重新存成不带任何文字块的 PNG——看起来和原图一样。
         /// 最后再读一遍，还能读出参数就不给（返回 null 和原因），免得以为去掉了其实没去掉。
         /// </summary>
@@ -37,6 +38,12 @@ namespace TiefseeFilterApp
                     outFile = Path.Combine(outDir, stem + ".gif");   // GIF 里没有生成参数
                     File.WriteAllBytes(outFile, bytes);
                 }
+                else if (WebpAnimated(new MemoryStream(bytes, false)))
+                {
+                    // WebP 动图：解码重存只剩第一帧，所以直接删块。不动的 WebP 仍然解码重存（无损的像素里也可能藏着参数，照抄会留下）
+                    outFile = Path.Combine(outDir, stem + ".webp");
+                    File.WriteAllBytes(outFile, StripWebpChunks(bytes));
+                }
                 else
                 {
                     int w, h; bool alpha; string why;
@@ -52,7 +59,7 @@ namespace TiefseeFilterApp
                     SaveArgbPng(px, w, h, alpha, outFile);
                 }
             }
-            catch (Exception ex) { error = "去掉参数失败：" + ex.Message; return null; }
+            catch (Exception ex) { error = ErrText("去掉参数失败", ex); return null; }
             MetaResult m = null;
             try { m = ClassifyMetadata(outFile, true, false); } catch { }
             if (m != null && !m.ReadFailed && !string.IsNullOrEmpty(m.Source) && m.Source != "none")
@@ -65,28 +72,10 @@ namespace TiefseeFilterApp
             return outFile;
         }
 
-        /// <summary>JPEG：只留画面需要的段（量化表、哈夫曼表、帧头、JFIF、ICC 颜色、Adobe），EXIF / XMP / 注释 / 其它应用段全部去掉。</summary>
-        private static byte[] StripJpegSegments(byte[] b)
+        /// <summary>是不是 WebP 动图（混淆图只能做成不动的，要告诉用户一声）。</summary>
+        internal static bool IsAnimWebp(string file)
         {
-            var o = new MemoryStream(b.Length);
-            o.WriteByte(0xFF); o.WriteByte(0xD8);
-            int i = 2;
-            while (i + 3 < b.Length)
-            {
-                if (b[i] != 0xFF) { i++; continue; }
-                byte m = b[i + 1];
-                if (m == 0xFF) { i++; continue; }                       // 填充
-                if (m == 0xD9) { o.WriteByte(0xFF); o.WriteByte(0xD9); return o.ToArray(); }
-                if (m == 0xDA) { o.Write(b, i, b.Length - i); return o.ToArray(); }   // 扫描数据开始：后面原样照抄
-                if ((m >= 0xD0 && m <= 0xD7) || m == 0x01) { o.WriteByte(0xFF); o.WriteByte(m); i += 2; continue; }
-                int len = (b[i + 2] << 8) | b[i + 3];
-                if (len < 2 || i + 2 + len > b.Length) break;
-                bool drop = m == 0xFE || (m >= 0xE1 && m <= 0xEF && m != 0xE2 && m != 0xEE);   // 注释、APP1（EXIF / XMP）、APP3~APP13、APP15
-                if (!drop) o.Write(b, i, 2 + len);
-                i += 2 + len;
-            }
-            o.Write(b, i, Math.Max(0, b.Length - i));
-            return o.ToArray();
+            try { using (var s = File.OpenRead(file)) return WebpAnimated(s); } catch { return false; }
         }
 
         /// <summary>生成小番茄混淆图（按 EXIF 转正后再混淆），存成 PNG 返回路径。</summary>
@@ -110,7 +99,7 @@ namespace TiefseeFilterApp
         // 认出来以后缩略图、看图、分享都用还原后的样子。结果存 files/gallery_tomato.tsv（可删，删了重新查），还原图存 files/gtomato/ ----------
         private sealed class GalTomatoInfo { public string File; public string Source = "none", Model = "", Prompt = ""; public double Ratio; public bool Manual; }
         private static readonly Dictionary<string, GalTomatoInfo> _galTomato = new Dictionary<string, GalTomatoInfo>(StringComparer.Ordinal);   // 键 → 还原结果（null = 查过，不是）
-        private static bool _galTomatoLoaded;
+        private static bool _galTomatoLoaded, _galTomatoReadOk;   // ReadOk = 记录完整读出来了（没读全时不能按它删还原图）
         private static int _galTomatoVersion;
         private static readonly LinkedList<int> _galTomatoQueue = new LinkedList<int>();
         private static readonly HashSet<int> _galTomatoQueued = new HashSet<int>();
@@ -131,7 +120,7 @@ namespace TiefseeFilterApp
             _galTomatoLoaded = true;
             try
             {
-                if (!File.Exists(GalTomatoPath)) return;
+                if (!File.Exists(GalTomatoPath)) { _galTomatoReadOk = true; return; }
                 foreach (string line in File.ReadAllLines(GalTomatoPath))
                 {
                     var f = line.Split('\t');
@@ -144,6 +133,7 @@ namespace TiefseeFilterApp
                     if (f.Length > 6) double.TryParse(f[6], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out t.Ratio);
                     _galTomato[f[0]] = t;
                 }
+                _galTomatoReadOk = true;
             }
             catch (Exception ex) { LogWarn("读混淆图记录：" + ex.Message); }
         }
@@ -307,6 +297,55 @@ namespace TiefseeFilterApp
             return info;
         }
 
+        /// <summary>
+        /// 删掉已经没用的还原图：原图删了 / 换了内容的，以及标成「不是混淆图」以后留下的。相册列好、而且和上次不一样时在后台跑一次。
+        /// 只有「能看全部照片」时才做（只允许部分照片时，列表里没有的不等于没了）；原图还在手机上、或者那块存储（SD 卡）没插着的不动；
+        /// 手动解混淆的不动（自己标的，删了找不回来）。
+        /// </summary>
+        private static void GalTomatoClean(List<GalleryItem> list)
+        {
+            var th = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    lock (_galLock) if (_galPerm != "full") return;
+                    if (!Directory.Exists(GalTomatoDir)) return;
+                    var keys = new HashSet<string>(StringComparer.Ordinal); var paths = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var x in list) { keys.Add(GalKey(x)); if (x.Path.Length > 0) paths.Add(x.Path); }
+                    int n = 0; long bytes = 0;
+                    lock (_galTomatoDetectLock)   // 正在还原的那张先等它写完、记好
+                    lock (_galTomato)
+                    {
+                        GalTomatoLoadLocked();
+                        if (!_galTomatoReadOk) return;
+                        foreach (string k in _galTomato.Where(p => p.Value != null && !p.Value.Manual && !keys.Contains(p.Key) && GalPathGone(p.Key, paths)).Select(p => p.Key).ToList()) _galTomato.Remove(k);
+                        var used = new HashSet<string>(_galTomato.Where(p => p.Value != null).Select(p => Path.GetFileName(p.Value.File)), StringComparer.Ordinal);
+                        foreach (string f in Directory.GetFiles(GalTomatoDir, "*.png"))
+                        {
+                            if (used.Contains(Path.GetFileName(f))) continue;
+                            try { long len = new FileInfo(f).Length; File.Delete(f); n++; bytes += len; } catch { }
+                        }
+                    }
+                    if (n > 0) LogInfo("清掉没用的还原图 " + n + " 张，" + (bytes / 1048576) + " MB");
+                }
+                catch (Exception ex) { LogWarn("清理还原图：" + ex.Message); }
+            }) { IsBackground = true, Priority = System.Threading.ThreadPriority.Lowest, Name = "tomato-clean" };
+            th.Start();
+        }
+
+        // 键 = 路径|大小|修改时间。同一个路径上已经是另一份内容，或者文件确实不在了（它所在的存储还在）
+        private static bool GalPathGone(string key, HashSet<string> paths)
+        {
+            int b = key.LastIndexOf('|'), a = b > 0 ? key.LastIndexOf('|', b - 1) : -1;
+            if (a <= 0 || key[0] != '/') return false;
+            string path = key.Substring(0, a);
+            if (paths.Contains(path)) return true;
+            if (File.Exists(path)) return false;
+            var seg = path.Split('/');   // /storage/emulated/0/… 或 /storage/XXXX-XXXX/…
+            string root = seg.Length > 4 && seg[2] == "emulated" ? "/" + seg[1] + "/" + seg[2] + "/" + seg[3] : seg.Length > 3 ? "/" + seg[1] + "/" + seg[2] : "";
+            return root.Length > 0 && Directory.Exists(root);
+        }
+
         private static string GalTomatoThumbPath(GalleryItem it) { return Path.Combine(CacheRoot, "gthumb", it.Id + "_" + it.Mtime + "_" + it.Size + "_tm.jpg"); }
 
         /// <summary>混淆图的缩略图：用还原后的图缩小（短边约 360）。</summary>
@@ -346,7 +385,11 @@ namespace TiefseeFilterApp
             string key = GalKey(it);
             if (off)
             {
-                lock (_galTomato) GalTomatoSaveLocked(key, null);
+                lock (_galTomatoDetectLock)
+                {
+                    lock (_galTomato) GalTomatoSaveLocked(key, null);
+                    try { File.Delete(GalTomatoFileFor(key)); } catch { }   // 还原图用不到了（一张好几 MB）；以后再手动解混淆会重新生成
+                }
                 try { File.Delete(GalTomatoThumbPath(it)); } catch { }
                 GalTomatoSync(it);
                 return new Dictionary<string, object> { { "tomato", false }, { "item", GalTomatoItem(it) } };
@@ -358,7 +401,7 @@ namespace TiefseeFilterApp
             }
             if (it.Mime == "image/gif") return new Dictionary<string, object> { { "error", "GIF 动图没法解混淆" } };
             try { return TomatoJson(it, GalTomatoDetect(it, force)); }
-            catch (Exception ex) { return new Dictionary<string, object> { { "error", ex.Message.StartsWith("没法", StringComparison.Ordinal) ? ex.Message : "解混淆失败：" + ex.Message } }; }
+            catch (Exception ex) { return new Dictionary<string, object> { { "error", ex.Message.StartsWith("没法", StringComparison.Ordinal) ? ex.Message : ErrText("解混淆失败", ex) } }; }
         }
 
         // 参数变了以后的列表项（网页拿来更新这一张）

@@ -116,7 +116,7 @@ namespace TiefseeFilterApp
         }
 
         /// <summary>生成混淆图（小番茄算法）：返回 PNG 文件路径。已经是还原后的样子时，从还原后的画面重新混淆。</summary>
-        internal static string MakeScrambled(int id, out string message)
+        internal static string MakeScrambled(int id, string dir, out string message)
         {
             message = "";
             var cur = GetImage(id);
@@ -129,7 +129,6 @@ namespace TiefseeFilterApp
             TomatoPermute(px, dst, curve, false);
             string stem = Path.GetFileNameWithoutExtension(cur.Name);
             if (stem.EndsWith("_已还原")) stem = stem.Substring(0, stem.Length - 4);
-            string dir = Path.Combine(DropDir, "share");
             Directory.CreateDirectory(dir);
             string outFile = Path.Combine(dir, SafeFileName(stem) + "_混淆.png");
             using (var fs = new FileStream(outFile, FileMode.Create, FileAccess.Write)) SaveArgbPng(dst, w, h, alpha, fs);

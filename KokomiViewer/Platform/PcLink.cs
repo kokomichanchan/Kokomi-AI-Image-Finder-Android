@@ -38,6 +38,9 @@ namespace TiefseeFilterApp
         private const int DefaultLanPort = 18800;
         private static string PcLinksPath { get { return System.IO.Path.Combine(FilesRoot, "pc_links.json"); } }
 
+        // 收着收着没数据了，最多等多久。HttpClient.Timeout 只管到收到回答的开头，后面的内容（原图、安装包）断在一半会一直等下去
+        internal const int NetStallSeconds = 30;
+
         private static HttpClient PcHttp
         {
             get
@@ -47,7 +50,7 @@ namespace TiefseeFilterApp
                     // 自己带 Cookie 头，不让系统管 Cookie
                     // 用安卓自己的网络组件（.NET 的 SocketsHttpHandler 在 48 个一起找电脑时会被线程池卡住，一个都找不到）；
                     // 连接超时 4 秒：电脑换了地址时，旧地址常常没人应答，早点放弃好去找新地址
-                    var h = new Xamarin.Android.Net.AndroidMessageHandler { UseCookies = false, AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(4) };
+                    var h = new Xamarin.Android.Net.AndroidMessageHandler { UseCookies = false, AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(4), ReadTimeout = TimeSpan.FromSeconds(NetStallSeconds) };
                     var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(25) };
                     c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "KokomiViewer/1 (Android " + Build.VERSION.Release + "; " + Build.Model + ")");
                     _pcHttp = c;
@@ -56,48 +59,36 @@ namespace TiefseeFilterApp
             }
         }
 
+        private const string PcUnreachable = "连不上这台电脑：电脑关了、检索器没开、「手机访问」关了，或者手机和电脑不在同一个 Wi-Fi";
+        private static bool _pcLinksOk;   // 配对记录读出来了；没读出来时先当没有、不许保存，过几秒再读
+        private const string PcLinksUnreadable = "手机上存的配对记录现在读不出来，先别急着重新配对：关掉 App 再打开试试";
+
         private static void PcLoad()
         {
-            if (_pcLinks != null) return;
+            if (_pcLinks != null && _pcLinksOk) return;
+            IDictionary o;
+            _pcLinksOk = KeepRead(PcLinksPath, "已连接的电脑", out o);
+            if (!_pcLinksOk) { if (_pcLinks == null) _pcLinks = new List<PcLinkInfo>(); return; }
             var list = new List<PcLinkInfo>();
-            string cur = "phone";
-            try
-            {
-                if (File.Exists(PcLinksPath))
-                {
-                    var o = NewJson().DeserializeObject(File.ReadAllText(PcLinksPath, Encoding.UTF8)) as IDictionary;
-                    if (o != null)
-                    {
-                        cur = Convert.ToString(o["current"]) ?? "phone";
-                        if (o["links"] is IEnumerable arr)
-                            foreach (object x in arr)
-                                if (x is IDictionary d)
-                                    list.Add(new PcLinkInfo { id = S(d, "id"), host = S(d, "host"), name = S(d, "name"), token = S(d, "token"), pc_id = S(d, "pc_id"), added = long.TryParse(S(d, "added"), out long a) ? a : 0 });
-                    }
-                }
-            }
-            catch (Exception ex) { LogWarn("读已连接的电脑：" + ex.Message); }
+            string cur = o.Contains("current") ? Convert.ToString(o["current"]) ?? "phone" : "phone";
+            if (o.Contains("links") && o["links"] is IEnumerable arr)
+                foreach (object x in arr)
+                    if (x is IDictionary d)
+                        list.Add(new PcLinkInfo { id = S(d, "id"), host = S(d, "host"), name = S(d, "name"), token = S(d, "token"), pc_id = S(d, "pc_id"), added = long.TryParse(S(d, "added"), out long a) ? a : 0 });
             _pcLinks = list;
             _pcCurrent = cur == "phone" || list.Any(l => l.id == cur) ? cur : "phone";
         }
 
         private static string S(IDictionary d, string k) { return d.Contains(k) && d[k] != null ? Convert.ToString(d[k], CultureInfo.InvariantCulture) : ""; }
 
-        private static void PcSaveLocked()
+        private static bool PcSaveLocked()
         {
-            try
+            if (!_pcLinksOk) return false;
+            return KeepWrite(PcLinksPath, "已连接的电脑", new Dictionary<string, object>
             {
-                Directory.CreateDirectory(FilesRoot);
-                var o = new Dictionary<string, object>
-                {
-                    { "current", _pcCurrent },
-                    { "links", _pcLinks.Select(l => (object)new Dictionary<string, object> { { "id", l.id }, { "host", l.host }, { "name", l.name }, { "token", l.token }, { "pc_id", l.pc_id }, { "added", l.added } }).ToList() }
-                };
-                string tmp = PcLinksPath + ".tmp";
-                File.WriteAllText(tmp, NewJson().Serialize(o), new UTF8Encoding(false));
-                File.Move(tmp, PcLinksPath, true);
-            }
-            catch (Exception ex) { LogWarn("保存已连接的电脑：" + ex.Message); }
+                { "current", _pcCurrent },
+                { "links", _pcLinks.Select(l => (object)new Dictionary<string, object> { { "id", l.id }, { "host", l.host }, { "name", l.name }, { "token", l.token }, { "pc_id", l.pc_id }, { "added", l.added } }).ToList() }
+            });
         }
 
         /// <summary>现在看的是哪台电脑；看手机相册时返回 null。</summary>
@@ -145,6 +136,7 @@ namespace TiefseeFilterApp
             lock (_pcLock)
             {
                 PcLoad();
+                if (!_pcLinksOk) return new Dictionary<string, object> { { "error", PcLinksUnreadable } };
                 _pcLinks = _pcLinks.Where(l => l.id != id).ToList();
                 if (_pcCurrent == id) _pcCurrent = "phone";
                 _pcSwitchSeq++;
@@ -373,13 +365,14 @@ namespace TiefseeFilterApp
                 if (status == 401 || status == 403 || status == 404) return new Dictionary<string, object> { { "old", true } };
                 return new Dictionary<string, object> { { "error", d != null ? GetStr(d, "error", "电脑没有弹出配对码") : "电脑没有弹出配对码" } };
             }
-            catch (Exception ex) { return new Dictionary<string, object> { { "error", "连不上这台电脑：" + ex.Message } }; }
+            catch (Exception ex) { LogWarn("请求配对：" + ex.Message); return new Dictionary<string, object> { { "error", PcUnreachable } }; }
         }
 
         private static Dictionary<string, object> PcPair(string host, string code)
         {
             host = NormalizeHost(host);
             if (!System.Text.RegularExpressions.Regex.IsMatch(host, @"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$")) return new Dictionary<string, object> { { "error", "地址不对，要写成 192.168.1.5 这样的 IP 地址" } };
+            lock (_pcLock) { PcLoad(); if (!_pcLinksOk) return new Dictionary<string, object> { { "error", PcLinksUnreadable } }; }
             string txt;
             try
             {
@@ -390,7 +383,7 @@ namespace TiefseeFilterApp
                 var resp = PcHttp.SendAsync(req).GetAwaiter().GetResult();
                 txt = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             }
-            catch (Exception ex) { return new Dictionary<string, object> { { "error", "连不上这台电脑：" + ex.Message } }; }
+            catch (Exception ex) { LogWarn("配对：" + ex.Message); return new Dictionary<string, object> { { "error", PcUnreachable } }; }
             var d = NewJson().DeserializeObject(txt) as Dictionary<string, object>;
             if (d == null) return new Dictionary<string, object> { { "error", "电脑的回答读不懂" } };
             if (d.ContainsKey("error")) return new Dictionary<string, object> { { "error", GetStr(d, "error", "配对失败") } };
@@ -404,7 +397,7 @@ namespace TiefseeFilterApp
                 var link = new PcLinkInfo { id = Guid.NewGuid().ToString("N").Substring(0, 8), host = host, name = GetStr(d, "name", host), token = token, pc_id = pcId, added = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
                 list.Add(link);
                 _pcLinks = list; _pcCurrent = link.id; _pcSwitchSeq++;
-                PcSaveLocked();
+                if (!PcSaveLocked()) return new Dictionary<string, object> { { "ok", true }, { "warn", "配对成功，但是记录没能存下来（手机存储空间可能满了），下次打开 App 要重新配对" } };
             }
             return new Dictionary<string, object> { { "ok", true } };
         }
@@ -455,12 +448,42 @@ namespace TiefseeFilterApp
                 if (resp.Content.Headers.ContentType != null) mime = resp.Content.Headers.ContentType.MediaType ?? mime;
                 var cd = resp.Content.Headers.ContentDisposition;
                 if (cd != null) fileName = (cd.FileNameStar ?? cd.FileName ?? "").Trim('"');
-                return resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult();
+                return new NetBodyStream(resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult(), resp);
             }
             catch (Exception ex)
             {
                 if (!retried && PcRelocate(pc, host)) return PcStream(pc, pathAndQuery, out mime, out fileName, true);
                 LogWarn("从电脑取图：" + ex.Message); return null;
+            }
+        }
+
+        /// <summary>
+        /// 从网络收内容的流：收到一半断了 / 一直没数据时，改成抛 Java 的 IOException——网页的图片由系统的 WebView 读，
+        /// 它只认这一种「读失败」（当成图片没载出来），别的异常会让整个 App 退出。
+        /// </summary>
+        private sealed class NetBodyStream : Stream
+        {
+            private readonly Stream _s; private readonly IDisposable _owner;
+            public NetBodyStream(Stream s, IDisposable owner) { _s = s; _owner = owner; }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                try { return _s.Read(buffer, offset, count); }
+                catch (Java.IO.IOException) { throw; }
+                catch (Exception ex) { throw new Java.IO.IOException(ex.Message); }
+            }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) { try { _s.Dispose(); } catch { } try { _owner.Dispose(); } catch { } }
+                base.Dispose(disposing);
             }
         }
 
@@ -473,8 +496,15 @@ namespace TiefseeFilterApp
                 if (s == null) return null;
                 string dir = System.IO.Path.Combine(cacheRoot, "work", "pcimg");
                 Directory.CreateDirectory(dir);
-                string f = System.IO.Path.Combine(dir, "pc_" + id + ".bin");
-                using (var d = File.Create(f)) s.CopyTo(d);
+                string f = System.IO.Path.Combine(dir, "pc_" + id + "_" + Interlocked.Increment(ref _galShareSeq) + ".bin");   // 每次单独一个文件，用完由调用的人删掉
+                try { using (var d = File.Create(f)) s.CopyTo(d); }
+                catch (Java.IO.IOException ex)
+                {
+                    try { File.Delete(f); } catch { }   // 只有半张的图不留着
+                    LogWarn("从电脑取原图：" + ex.Message);
+                    throw new IOException("从电脑取图取到一半断了，看看手机和电脑的网络，再试一次");
+                }
+                catch { try { File.Delete(f); } catch { } throw; }
                 if (string.IsNullOrEmpty(name)) name = "image_" + id;
                 return f;
             }

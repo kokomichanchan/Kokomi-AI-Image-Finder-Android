@@ -62,6 +62,54 @@ namespace TiefseeFilterApp
             return true;
         }
 
+        // ---------- HEIC 给网页看 ----------
+        // 手机相机的「高效」格式（HEIC / HEIF）网页组件不会解，给网页看之前先转成 JPEG。只管显示：分享、保存、读参数用的都是原文件。
+        private static readonly System.Threading.SemaphoreSlim _heicGate = new System.Threading.SemaphoreSlim(2);   // 一张解开要几十到一百多 MB，最多两张一起转
+
+        /// <summary>转成 JPEG；转不了（安卓 9 以前、文件坏了）返回 null。</summary>
+        internal static Stream HeicToJpeg(Func<ImageDecoder.Source> open)
+        {
+            if (Android.OS.Build.VERSION.SdkInt < Android.OS.BuildVersionCodes.P) return null;
+            _heicGate.Wait();
+            try
+            {
+                using (var src = open())
+                using (var bmp = ImageDecoder.DecodeBitmap(src, new HeicSize()))
+                {
+                    if (bmp == null) return null;
+                    try
+                    {
+                        var ms = new MemoryStream();
+                        if (!bmp.Compress(Bitmap.CompressFormat.Jpeg, 92, ms)) return null;
+                        ms.Position = 0;
+                        return ms;
+                    }
+                    finally { bmp.Recycle(); }
+                }
+            }
+            catch (Exception ex) { LogWarn("HEIC 转成 JPEG：" + ex.Message); return null; }
+            finally { _heicGate.Release(); }
+        }
+
+        /// <summary>最长边超过 6000 的缩小几分之一再解，省内存（手机屏幕上看不出差别）。</summary>
+        private sealed class HeicSize : Java.Lang.Object, ImageDecoder.IOnHeaderDecodedListener
+        {
+            public void OnHeaderDecoded(ImageDecoder decoder, ImageDecoder.ImageInfo info, ImageDecoder.Source source)
+            {
+                decoder.Allocator = ImageDecoderAllocator.Software;
+                int m = Math.Max(info.Size.Width, info.Size.Height), k = 1;
+                while (m / k > 6000) k++;
+                if (k > 1) decoder.SetTargetSampleSize(k);
+            }
+        }
+
+        /// <summary>打开网页之前先走一遍（MainActivity 的 WarmUp），用一张 1×1 的 PNG 代替 HEIC，走的是同一条路。</summary>
+        internal static void HeicWarmUp()
+        {
+            byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+            HeicToJpeg(() => ImageDecoder.CreateSource(Java.Nio.ByteBuffer.Wrap(png)))?.Dispose();
+        }
+
         private static int ExifOrientation(byte[] bytes)
         {
             try
@@ -106,7 +154,7 @@ namespace TiefseeFilterApp
                     return px;
                 }
             }
-            catch (Exception ex) { why = "读不出像素：" + ex.Message; return null; }
+            catch (Exception ex) { why = ErrText("读不出像素", ex); return null; }
         }
 
         /// <summary>按 EXIF 方向（2~8）把像素转正，逐像素搬运，不重采样。</summary>
