@@ -13,7 +13,7 @@
 <a href="https://github.com/kokomichanchan/Kokomi-AI-Image-Finder"><b>💻 电脑版（Windows）</b></a>
 </p>
 
-<p align="center">免费 · <a href="LICENSE">开源（GPL-3.0）</a> · 安卓 7.0 以上 · 没有广告 · 图片不会上传到任何地方</p>
+<p align="center">免费 · <a href="LICENSE">开源（GPL-3.0）</a> · 安卓 7.0 以上（64 位）· 没有广告 · 图片不会上传到任何地方</p>
 
 ## 有什么功能
 
