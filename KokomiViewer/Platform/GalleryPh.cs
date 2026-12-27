@@ -11,11 +11,11 @@ namespace TiefseeFilterApp
     /// 手机相册的「过滤图」（占位元数据：有人删掉原参数后写进 👻👻👻、Cleaned、There's nothing here 这种内容）。
     /// 规则引擎和默认规则用电脑版同一份（src\PlaceholderRules.cs）；手机上暂时只用默认规则，不能编辑。
     /// 总开关和「这张不是占位图」存 files/gallery_ph.json；尺寸 / 种子 / 软件这些参数后台读，存 files/gallery_params.tsv（可删，删了重读）。
-    /// 总开关打开时：命中的图只在来源「过滤图」里出现，其它来源、全部、星标、模型计数、找相似图里都不出现（同电脑版）。
+    /// 总开关默认开（2026-12-26 用户定，同电脑版；以前默认关，自己点过开关、存过设置的照旧）。打开时：命中的图只在来源「过滤图」里出现，其它来源、全部、星标、模型计数、找相似图里都不出现（同电脑版）。
     /// </summary>
     internal static partial class Program
     {
-        private sealed class GalPhSettings { public bool filter; public List<string> exceptions = new List<string>(); }
+        private sealed class GalPhSettings { public bool filter = true; public List<string> exceptions = new List<string>(); }
 
         private static string GalPhPath { get { return Path.Combine(FilesRoot, "gallery_ph.json"); } }
         private static string GalPrmPath { get { return Path.Combine(FilesRoot, "gallery_params.tsv"); } }
