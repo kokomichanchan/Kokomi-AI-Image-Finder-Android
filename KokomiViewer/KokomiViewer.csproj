@@ -16,13 +16,13 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>KokomiViewer</RootNamespace>
     <ApplicationId>com.kokomichan.imagefinder</ApplicationId>
-    <ApplicationVersion>2010000</ApplicationVersion>
-    <ApplicationDisplayVersion>2.10</ApplicationDisplayVersion>
+    <ApplicationVersion>2011000</ApplicationVersion>
+    <ApplicationDisplayVersion>2.11</ApplicationDisplayVersion>
     <DefineConstants>$(DefineConstants);KOKOMI_ANDROID</DefineConstants>
     <!-- 测试正式版配置时：-p:KokomiWebDebug=true 让电脑上的 Chrome 能检查网页（发布的版本不带） -->
     <DefineConstants Condition="'$(KokomiWebDebug)' == 'true'">$(DefineConstants);KOKOMI_WEBDEBUG</DefineConstants>
-    <!-- 只打 ARM 手机用的两种（模拟器用的 x86 / x64 不要），安装包小一半 -->
-    <RuntimeIdentifiers Condition="'$(Configuration)' == 'Release'">android-arm64;android-arm</RuntimeIdentifiers>
+    <!-- 只打 64 位 ARM 手机用的（v2.11 起不再带 32 位的那份，安装包小一半；模拟器用的 x86 / x64 也不要） -->
+    <RuntimeIdentifiers Condition="'$(Configuration)' == 'Release'">android-arm64</RuntimeIdentifiers>
     <AndroidPackageFormat Condition="'$(Configuration)' == 'Release'">apk</AndroidPackageFormat>
     <!-- 共用的电脑版代码里有些变量 / 分支在安卓上用不到 -->
     <NoWarn>$(NoWarn);CS0168;CS0169;CS0219;CS0414;CS0649;CS0162;CA1416;CA1422;CS8632</NoWarn>
@@ -39,6 +39,8 @@
   <PropertyGroup Condition="'$(KokomiTest)' == 'true'">
     <ApplicationId>com.kokomichan.imagefinder.test</ApplicationId>
     <ApplicationDisplayVersion>测试版</ApplicationDisplayVersion>
+    <!-- 测试版的版本代码按时间递增：反复装不会被系统当成旧版拦住 -->
+    <ApplicationVersion>$([System.DateTime]::Now.ToString('yyMMddHH'))</ApplicationVersion>
     <DefineConstants>$(DefineConstants);KOKOMI_TEST;KOKOMI_WEBDEBUG</DefineConstants>
     <AndroidManifestPlaceholders>appLabel=扣扣米 测试版</AndroidManifestPlaceholders>
   </PropertyGroup>
