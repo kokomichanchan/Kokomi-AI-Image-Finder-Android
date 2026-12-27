@@ -62,6 +62,6 @@
 - **开源**：[GPL-3.0](LICENSE)。图标和介绍图里的扣扣米形象版权归原作者，不在开源授权范围内。
 - **自己编译**：`KokomiViewer/` 是 App，`shared/` 是从电脑版复制过来的共用代码（读元数据、混淆、找相似图、手机网页）。需要 .NET 10 SDK（装上 android 工作负载）、JDK 17 和 Android SDK，运行 `build_android.ps1 -Tools <放这三样的文件夹>`，或者直接 `dotnet build KokomiViewer -f net10.0-android`。
 - **反馈**：在 Issues 里提，说明手机型号、安卓版本和 App 版本。
-- **开发者**：kokomichanchan（作者）、Claude（Anthropic 的 AI，参与编写和审查代码、文档）、[Gemini](https://github.com/gemini-code-assist)（Google 的 AI，参与协助开发与维护）
+- **开发者**：kokomichanchan（作者）、Claude（Anthropic 的 AI，参与编写和审查代码、文档）、[Gemini](https://github.com/gemini-code-assist)（Google 的 AI，参与协助开发与维护）、[Codex](https://github.com/codex)（OpenAI 的 AI，参与协助开发与维护）
 
 > 截图里的图片是演示用图，提示词和参数是演示数据。
